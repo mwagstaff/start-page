@@ -5,6 +5,9 @@ import SwiftUI
 import WebKit
 
 @main struct Tab1App: App {
+  init() { WatchCompanion.shared.start() }
+  @AppStorage("showReadStories") private var showRead = false
+  @AppStorage("readWhenPassed") private var scrollRead = true
   @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
   @State private var store = LibraryStore.shared
   @Environment(\.scenePhase) private var phase
@@ -28,7 +31,12 @@ import WebKit
             await store.refresh(download: store.automatic)
           }
         }
-      }.onChange(of: phase) { _, value in
+      }.onChange(of: showRead) { WatchCompanion.shared.changed() }
+      .onChange(of: scrollRead) { WatchCompanion.shared.changed() }
+      .task(id: phase) {
+        if phase == .active { await store.resumeForegroundImages() }
+      }
+      .onChange(of: phase) { _, value in
         if value == .active {
           DownloadDiagnostics.shared.activated()
           StoryPush.shared.activated()
@@ -518,8 +526,12 @@ private struct DownloadLogView: View {
     }
     .navigationTitle("Background download log")
     .navigationBarTitleDisplayMode(.inline)
-    .onAppear { report = DownloadDiagnostics.shared.report() }
-    .toolbar { ShareLink(item: report) { Label("Share log", systemImage: "square.and.arrow.up") } }
+    .overlay { if report.isEmpty { ProgressView("Loading download log…") } }
+    .task { report = await DownloadDiagnostics.shared.report() }
+    .toolbar {
+      ShareLink(item: report) { Label("Share log", systemImage: "square.and.arrow.up") }
+        .disabled(report.isEmpty)
+    }
   }
 }
 

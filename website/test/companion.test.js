@@ -100,7 +100,8 @@ test("article errors distinguish extraction failure from temporary upstream fail
   const handler = createCompanion({ directory, cards: async () => ({}), fetchArticle: async () => {
     attempts++;
     if (attempts === 1) throw Object.assign(new Error("Publisher timed out"), { status: 502 });
-    if (attempts === 2) return "<html><body>Unavailable</body></html>";
+    if (attempts === 2) throw Object.assign(new Error("The site answered HTTP 403."), { status: 502, retryable: false });
+    if (attempts === 3) return "<html><body>Unavailable</body></html>";
     return `<html><body><article><h1>Recovered</h1><p>${"The publisher recovered and the story is available again. ".repeat(20)}</p></article></body></html>`;
   }});
   const server = createServer((req, res) => handler(req, res, new URL(req.url, "http://localhost")));
@@ -114,12 +115,15 @@ test("article errors distinguish extraction failure from temporary upstream fail
     assert.equal((await response.json()).retryable, true);
     response = await request();
     assert.equal(response.status, 422);
+    assert.deepEqual(await response.json(), { error: "The site answered HTTP 403.", retryable: false });
+    response = await request();
+    assert.equal(response.status, 422);
     assert.equal((await response.json()).retryable, false);
     response = await request();
     assert.equal(response.status, 200);
     assert.match((await response.json()).html, /publisher recovered/);
     await request();
-    assert.equal(attempts, 3, "successful extraction is cached, failures are not");
+    assert.equal(attempts, 4, "successful extraction is cached, failures are not");
   } finally {
     await new Promise(resolve => server.close(resolve));
     await rm(directory, { recursive: true, force: true });

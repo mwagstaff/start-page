@@ -25,6 +25,7 @@ const summary = { unavailable: true, pending: false,
   discussion: { bullets: ["Readers compared the two routes."], count: 1, total: 2, updated: "2026-11-18T10:00:00.000Z" } };
 const interruptedRefreshes = new Set();
 const backgroundEditions = new Map();
+const stalledConnections = new Map();
 let longArticle = false;
 let pendingSummaryReady = false;
 let downloadFailures = 0, failureStatus = 503, articleAttempts = 0;
@@ -36,6 +37,32 @@ async function handleRequest(req, res) {
   for await (const chunk of req) body += chunk;
   const value = body ? JSON.parse(body) : {};
   const route = new URL(req.url, "http://localhost").pathname;
+  const stallID = route.match(/^\/stalled-resume\/([^/]+)\//)?.[1];
+  if (stallID) {
+    let gate = stalledConnections.get(stallID);
+    if (route.endsWith("/test")) {
+      if (value.stall && !gate) {
+        gate = { next: 0, waiting: new Map() };
+        stalledConnections.set(stallID, gate);
+      }
+      if (value.release && gate) {
+        stalledConnections.delete(stallID);
+        for (const release of gate.waiting.values()) release();
+      }
+      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(gate ? [...gate.waiting.keys()] : []));
+      return;
+    }
+    if (gate) {
+      const id = ++gate.next;
+      await new Promise(resolve => {
+        gate.waiting.set(id, resolve);
+        res.once("close", resolve);
+      });
+      gate.waiting.delete(id);
+      if (res.destroyed) return;
+    }
+  }
   const editionID = route.match(/^\/background-edition\/([^/]+)\//)?.[1];
   if (editionID) {
     const edition = backgroundEditions.get(editionID) ?? { published: false, offline: false, served: false };
@@ -52,7 +79,14 @@ async function handleRequest(req, res) {
         if (value.disconnect) edition.offline = true;
       }
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ served: edition.served }));
+      res.end(JSON.stringify({ served: edition.served, imageRequested: !!edition.imageRequested,
+        duplicateArticleRequest: !!edition.duplicateArticleRequest }));
+      return;
+    }
+    if (route.endsWith("/article-image.png")) {
+      edition.imageRequested = true;
+      res.writeHead(200, { "Content-Type": "image/png" });
+      res.end(readFileSync(new URL("../public/apple-touch-icon.png", import.meta.url)));
       return;
     }
     if (edition.offline || (edition.failSync && route.endsWith("/sync"))) { res.writeHead(503).end(); return; }
@@ -78,9 +112,12 @@ async function handleRequest(req, res) {
       } else {
         const requested = new URL(req.url, "http://localhost").searchParams.get("url");
         res.end(JSON.stringify({ title: "Afternoon edition", extractionVersion: 3,
-          html: "<p>The afternoon report is ready to read offline.</p>", images: [],
+          html: "<p>The afternoon report is ready to read offline.</p>", images: [`/background-edition/${editionID}/article-image.png`],
           downloadedAt: new Date().toISOString() }));
-        if (requested === link) edition.served = true;
+        if (requested === link) {
+          if (edition.served) edition.duplicateArticleRequest = true;
+          edition.served = true;
+        }
       }
       return;
     }
@@ -120,13 +157,14 @@ async function handleRequest(req, res) {
   if (route.startsWith("/pending-summary/") && route.endsWith("/cards")) pendingSummaryReady = false;
   let response;
   const readingTest = route.match(/^\/reading-test\/([^/]+)\//)?.[1];
-  if (readingTest && (route.endsWith("/create") || route.endsWith("/sync"))) {
+  const libraryID = readingTest ?? stallID ?? editionID;
+  if (libraryID && (route.endsWith("/create") || route.endsWith("/sync"))) {
     if (route.includes("/tiny-batches/") && Object.keys(value.reading ?? {}).length > 1) {
       res.writeHead(413).end();
       return;
     }
-    const state = readingTests.get(readingTest) ?? {
-      settings: { ...settings, tabs: { home: { cards: [{ id: "fixture", limit: 1 }] } } },
+    const state = readingTests.get(libraryID) ?? {
+      settings: readingTest ? { ...settings, tabs: { home: { cards: [{ id: "fixture", limit: route.includes("/header-edge/") ? 2 : 1 }] } } } : settings,
       reading: {}, revision: 0,
     };
     if (route.includes("/hn-coverage/") && !readingTests.has(readingTest)) {
@@ -137,7 +175,7 @@ async function handleRequest(req, res) {
       state.reading[id] = { ...state.reading[id], ...patch };
     }
     if (req.method === "POST") state.revision++;
-    readingTests.set(readingTest, state);
+    readingTests.set(libraryID, state);
     response = { ...state, token: "fixture-token" };
   } else if (route.endsWith("/create"))
     response = { token: "fixture-token", revision, settings, reading };
@@ -227,6 +265,15 @@ async function handleRequest(req, res) {
       title: `Journey story ${i}`, link: `https://example.org/journey/${i}`, source: "Test newspaper",
     });
     stories.forEach((story, i) => { story.date = new Date(Date.now() - i * 60000).toISOString(); });
+  }
+  if (route.includes("/header-edge/") && route.endsWith("/cards")) {
+    const items = response.cards[0].items;
+    for (const i of [1, 2]) Object.assign(items[i], {
+      comments: 100 + i, commentsUrl: "https://news.ycombinator.com/item?id=" + i,
+    });
+    response.cards.push({ id: "further", title: "More news", items: items.slice(25).map(story => ({
+      ...story, link: story.link + "-other", title: story.title + " elsewhere",
+    })) });
   }
   if (route.includes("/hn-coverage/") && route.endsWith("/cards")) {
     const items = Array.from({ length: 24 }, (_, i) => ({

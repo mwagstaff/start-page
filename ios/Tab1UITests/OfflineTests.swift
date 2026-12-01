@@ -289,6 +289,58 @@ final class OfflineTests: XCTestCase {
     XCTAssertTrue(updated.exists)
     XCTAssertFalse(app.staticTexts["cancelled"].exists)
   }
+  @MainActor func testReopeningWithStalledConnectionKeepsCachedLibraryInteractive() async throws {
+    let base = ProcessInfo.processInfo.environment["TAB1_FIXTURE_SERVER"] ?? "http://localhost:3068"
+    let server = base + "/stalled-resume/" + UUID().uuidString
+    @Sendable func connections(_ action: String? = nil) async throws -> Set<Int> {
+      var request = URLRequest(url: URL(string: server + "/test")!)
+      if let action {
+        request.httpMethod = "POST"
+        request.httpBody = try JSONEncoder().encode([action: true])
+      }
+      let (data, _) = try await URLSession.shared.data(for: request)
+      return try JSONDecoder().decode(Set<Int>.self, from: data)
+    }
+
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", "--reset-ui-library", "-server", server,
+                           "-automatic", "YES", "-showReadStories", "YES", "-readWhenPassed", "NO"]
+    app.launch()
+    let headline = app.staticTexts["A story ready for the journey"].firstMatch
+    XCTAssertTrue(headline.waitForExistence(timeout: 20))
+    headline.tap()
+    let body = app.webViews.staticTexts["Offline reading works even when the connection disappears."]
+    XCTAssertTrue(body.waitForExistence(timeout: 30))
+    app.navigationBars.buttons.element(boundBy: 0).tap()
+
+    _ = try await connections("stall")
+    addTeardownBlock { _ = try await connections("release") }
+    XCUIDevice.shared.press(.home)
+    XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+    var held = try await connections()
+    let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+    while held.isEmpty && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(100))
+      held = try await connections()
+    }
+    XCTAssertFalse(held.isEmpty, "A request must already be stalled before reopening")
+    app.activate()
+    app.scrollViews.firstMatch.swipeUp()
+    app.scrollViews.firstMatch.swipeDown()
+    headline.tap()
+    XCTAssertTrue(body.waitForExistence(timeout: 3))
+    let save = app.buttons["Save"]
+    let wasSaved = !save.exists
+    (wasSaved ? app.buttons["Unsave"] : save).tap()
+    XCTAssertTrue((wasSaved ? save : app.buttons["Unsave"]).exists)
+    app.tabBars.buttons["Settings"].tap()
+    XCTAssertTrue(app.navigationBars["Settings"].exists)
+    app.tabBars.buttons["Latest"].tap()
+    XCTAssertTrue(body.exists, "The cached reader should retain its place across tab changes")
+    let stillHeld = try await connections()
+    XCTAssertFalse(held.isDisjoint(with: stillHeld), "Interactions must finish before the stalled request returns")
+  }
+
   func testHomeWithoutCacheWhenServerIsUnavailable() {
     let app = XCUIApplication()
     app.launchArguments = [
@@ -444,6 +496,46 @@ final class OfflineTests: XCTestCase {
     app.activate()
     XCTAssertTrue(next.waitForNonExistence(timeout: 8))
     XCTAssertTrue(app.staticTexts["HN headline 14"].isHittable)
+  }
+
+  func testLatestMarksStoryAtHeaderEdge() { checkHeaderEdge(archive: false) }
+  func testAllStoriesMarksStoryAtHeaderEdge() { checkHeaderEdge(archive: true) }
+
+  private func checkHeaderEdge(archive: Bool) {
+    let app = XCUIApplication()
+    let server = "http://localhost:3068/reading-test/" + UUID().uuidString + "/header-edge"
+    app.launchArguments = ["--ui-testing", "--reset-ui-library", "-server", server, "-automatic", "NO",
+                           "-readWhenPassed", "YES", "-showReadStories", "NO"]
+    app.launch()
+    let title = archive ? "Journey story 2" : "Journey story 1"
+    XCTAssertTrue(app.staticTexts["Journey story 1"].waitForExistence(timeout: 30))
+    if archive { app.tabBars.buttons["All stories"].tap() }
+    let row = app.buttons.containing(.staticText, identifier: title).firstMatch
+    let actions = app.buttons[archive ? "102 comments" : "101 comments"]
+    XCTAssertTrue(actions.waitForExistence(timeout: 5))
+    if !archive {
+      actions.tap()
+      app.navigationBars.buttons.firstMatch.tap()
+      XCTAssertTrue(actions.waitForExistence(timeout: 5))
+    }
+    let bar = app.navigationBars.firstMatch
+    let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.78))
+    // Stop on both sides of the real navigation bar, including its collapsed height.
+    func moveBottom(to distance: CGFloat) {
+      for _ in 0..<6 {
+        let delta = actions.frame.maxY - bar.frame.maxY - distance
+        if abs(delta) <= 3 { break }
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -delta - (delta > 0 ? 10 : -10))),
+                    withVelocity: .slow, thenHoldForDuration: 0.4)
+      }
+    }
+    moveBottom(to: 9)
+    XCTAssertGreaterThan(actions.frame.maxY, bar.frame.maxY)
+    XCTAssertEqual(row.value as? String, "Unread")
+    moveBottom(to: -5)
+    XCTAssertLessThanOrEqual(actions.frame.maxY, bar.frame.maxY)
+    XCTAssertGreaterThan(actions.frame.maxY, bar.frame.maxY - 20)
+    XCTAssertEqual(row.value as? String, "Read")
   }
 
   func testLatestScrollGreysHeadlinesUntilPullToRefresh() {
@@ -681,6 +773,101 @@ final class OfflineTests: XCTestCase {
     XCTAssertTrue(app.staticTexts["A thoughtful offline reply."].waitForExistence(timeout: 15))
   }
 
+  @MainActor func testInterruptedArticleHandoffRecoversOnRelaunch() async throws {
+    let base = ProcessInfo.processInfo.environment["TAB1_FIXTURE_SERVER"] ?? "http://localhost:3068"
+    let server = base + "/background-edition/" + UUID().uuidString
+    let endpoint = try XCTUnwrap(URL(string: server + "/test"))
+    var publish = URLRequest(url: endpoint)
+    publish.httpMethod = "POST"
+    publish.httpBody = try JSONEncoder().encode(["publish": true])
+    _ = try await URLSession.shared.data(for: publish)
+
+    let app = XCUIApplication()
+    app.launchEnvironment["TAB1_TEST_DIAGNOSTICS_SUITE"] = "tab1.test." + UUID().uuidString
+    let args = ["--ui-testing", "-server", server, "-automatic", "YES", "-showReadStories", "YES"]
+    func openLog() {
+      let archive = app.tabBars.buttons["All stories"]
+      archive.tap()
+      let details = app.buttons["Download details"]
+      if !details.waitForExistence(timeout: 2) { archive.tap() }
+      details.tap()
+      let log = app.buttons["Background download log"]
+      if !log.isHittable { app.swipeUp() }
+      log.tap()
+    }
+    app.launchArguments = args + ["--reset-ui-library", "--hold-staged-article"]
+    app.launch()
+    XCTAssertTrue(app.staticTexts["Afternoon edition"].firstMatch.waitForExistence(timeout: 20))
+    openLog()
+    XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Test article staged for relaunch")).firstMatch.waitForExistence(timeout: 5))
+    app.terminate()
+
+    app.launchArguments = args
+    app.launch()
+    let headline = app.staticTexts["Afternoon edition"].firstMatch
+    XCTAssertTrue(headline.waitForExistence(timeout: 15))
+    headline.tap()
+    XCTAssertTrue(app.webViews.staticTexts["The afternoon report is ready to read offline."].waitForExistence(timeout: 10))
+    openLog()
+    XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Article handoff recovery: recovered=1")).firstMatch.waitForExistence(timeout: 5))
+    let (data, _) = try await URLSession.shared.data(from: endpoint)
+    let state = try JSONDecoder().decode([String: Bool].self, from: data)
+    XCTAssertEqual(state["served"], true)
+    XCTAssertEqual(state["duplicateArticleRequest"], false)
+
+    app.terminate()
+    publish.httpBody = try JSONEncoder().encode(["disconnect": true])
+    _ = try await URLSession.shared.data(for: publish)
+    app.launchEnvironment["TAB1_TEST_DIAGNOSTICS_SUITE"] = "tab1.test." + UUID().uuidString
+    app.launch()
+    XCTAssertTrue(headline.waitForExistence(timeout: 15))
+    headline.tap()
+    XCTAssertTrue(app.webViews.staticTexts["The afternoon report is ready to read offline."].waitForExistence(timeout: 10))
+    openLog()
+    XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@",
+      "Article handoff recovery: recovered=0, already saved=0, discarded=0, uncommitted=0, unreadable=0")).firstMatch.waitForExistence(timeout: 5))
+  }
+
+  @MainActor func testUnchangedBackgroundEditionReportsNoData() async throws {
+    let base = ProcessInfo.processInfo.environment["TAB1_FIXTURE_SERVER"] ?? "http://localhost:3068"
+    let server = base + "/background-edition/" + UUID().uuidString
+    let endpoint = try XCTUnwrap(URL(string: server + "/test"))
+    var publish = URLRequest(url: endpoint)
+    publish.httpMethod = "POST"
+    publish.httpBody = try JSONEncoder().encode(["publish": true])
+    _ = try await URLSession.shared.data(for: publish)
+    let app = XCUIApplication()
+    app.launchEnvironment["TAB1_TEST_DIAGNOSTICS_SUITE"] = "tab1.test." + UUID().uuidString
+    app.launchArguments = ["--ui-testing", "--reset-ui-library", "-server", server, "-automatic", "YES"]
+    app.launch()
+    XCTAssertTrue(app.staticTexts["Afternoon edition"].firstMatch.waitForExistence(timeout: 20))
+    // The foreground image request follows installation of the article body.
+    var ready = false
+    let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+    while !ready && ContinuousClock.now < deadline {
+      let (data, _) = try await URLSession.shared.data(from: endpoint)
+      ready = try JSONDecoder().decode([String: Bool].self, from: data)["imageRequested"] == true
+      if !ready { try await Task.sleep(for: .milliseconds(250)) }
+    }
+    XCTAssertTrue(ready)
+    XCUIDevice.shared.press(.home)
+    XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8) || app.state == .runningBackgroundSuspended)
+    try await Task.sleep(for: .seconds(2))
+    app.activate()
+    XCTAssertTrue(app.staticTexts["Afternoon edition"].firstMatch.waitForExistence(timeout: 10))
+    let archive = app.tabBars.buttons["All stories"]
+    archive.tap()
+    let details = app.buttons["Download details"]
+    if !details.waitForExistence(timeout: 2) { archive.tap() }
+    XCTAssertTrue(details.waitForExistence(timeout: 5))
+    details.tap()
+    let log = app.buttons["Background download log"]
+    if !log.isHittable { app.swipeUp() }
+    log.tap()
+    XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@",
+      "cards changed=false, new stories=0, changed story files=0, result=noData")).firstMatch.waitForExistence(timeout: 10))
+  }
+
   @MainActor func testNewEditionDownloadsWhileBackgrounded() async throws {
     try await checkBackgroundEdition(refreshInProgress: false)
   }
@@ -702,7 +889,7 @@ final class OfflineTests: XCTestCase {
   ) async throws {
     let fixtureServer = ProcessInfo.processInfo.environment["TAB1_FIXTURE_SERVER"] ?? "http://localhost:3068"
     let server = fixtureServer + "/background-edition/" + UUID().uuidString
-    func fixture(_ action: String? = nil) async throws -> Bool {
+    func fixture(_ action: String? = nil, flag: String = "served") async throws -> Bool {
       var request = URLRequest(url: URL(string: server + "/test")!)
       if let action {
         request.httpMethod = "POST"
@@ -710,10 +897,11 @@ final class OfflineTests: XCTestCase {
       }
       let (data, response) = try await URLSession.shared.data(for: request)
       XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
-      return try JSONDecoder().decode([String: Bool].self, from: data)["served"] == true
+      return try JSONDecoder().decode([String: Bool].self, from: data)[flag] == true
     }
 
     let app = XCUIApplication()
+    app.launchEnvironment["TAB1_TEST_DIAGNOSTICS_SUITE"] = "tab1.test." + UUID().uuidString
     if refreshInProgress { _ = try await fixture("holdFirst") }
     if failFirstArticle { _ = try await fixture("failFirstArticle") }
     if cachedBeforeExit { _ = try await fixture("publish") }
@@ -743,6 +931,8 @@ final class OfflineTests: XCTestCase {
       served = try await fixture()
     }
     XCTAssertTrue(served, "The new article must be fetched before foregrounding")
+    let imageBeforeOpen = try await fixture(flag: "imageRequested")
+    XCTAssertFalse(imageBeforeOpen, "Images should wait until foreground activation")
     _ = try await fixture("disconnect")
     app.activate()
     let headline = app.staticTexts["Afternoon edition"].firstMatch
@@ -750,6 +940,13 @@ final class OfflineTests: XCTestCase {
     headline.tap()
     let body = app.webViews.staticTexts["The afternoon report is ready to read offline."]
     XCTAssertTrue(body.waitForExistence(timeout: 15))
+    let imageDeadline = ContinuousClock.now.advanced(by: .seconds(15))
+    var imageAfterOpen = try await fixture(flag: "imageRequested")
+    while !imageAfterOpen && ContinuousClock.now < imageDeadline {
+      try await Task.sleep(for: .milliseconds(250))
+      imageAfterOpen = try await fixture(flag: "imageRequested")
+    }
+    XCTAssertTrue(imageAfterOpen, "Deferred article images must resume on reopening")
 
     app.terminate()
     app.launchArguments = ["--ui-testing", "-showReadStories", "YES", "-server", "http://localhost:9", "-automatic", "NO"]
@@ -767,9 +964,9 @@ final class OfflineTests: XCTestCase {
       XCTAssertTrue(report.waitForExistence(timeout: 5))
       for evidence in ["Entered background", "newly discovered stories", "article · HTTP 502",
                        "article · retry submitted", "article · completed", "System queue (background check ended)",
-                       "System queue (activation)", "article attempt 1 timing sample: request=",
-                       "article attempt 2 timing sample: request=", "article · attempt 1 network timing:",
-                       "article · attempt 2 network timing:", "last byte=", "article retry causes:"] {
+                       "System queue (activation)", "article attempt 1 timing sample: queued=",
+                       "article attempt 2 timing sample: queued=", "article · attempt 1 network timing:",
+                       "article · attempt 2 network timing:", "request=", "last byte=", "article retry causes:", "result=newData"] {
         XCTAssertTrue(report.label.contains(evidence), "Missing diagnostic: \(evidence)")
       }
       XCTAssertFalse(report.label.contains("example.org"))

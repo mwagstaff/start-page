@@ -214,7 +214,9 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
     UserDefaults.standard.set(signInProvider, forKey: "tab1.signInProvider")
   }
   private(set) var accountActive = UserDefaults.standard.bool(forKey: "tab1.accountActive")
-  private(set) var downloadScope = UserDefaults.standard.string(forKey: "tab1.downloadScope")
+  private static let scopeKey = ProcessInfo.processInfo.arguments.contains("--ui-testing")
+    ? "tab1.test.downloadScope" : "tab1.downloadScope"
+  private(set) var downloadScope: String?
   private(set) var root: URL
   private let monitor = NWPathMonitor()
   var endingSession = false
@@ -222,7 +224,10 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
   private var connectionEpoch = 0
   private var refreshAfterCurrent = false
   private var currentRefresh: Task<Bool, Never>?
+  @ObservationIgnored private var changedStoryFiles = 0
+  @ObservationIgnored private var discoveredStories = 0
   private var currentRefreshDownloads = false
+  @ObservationIgnored private var newlyCollectedForRefresh: [String: String] = [:]
   private var lastExitCheck: Date?
   @ObservationIgnored private var cachedTokens: [String: String] = [:]
   private func credential() async -> String {
@@ -245,6 +250,13 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
   @ObservationIgnored private var uncheckedPayloadBytes: Int64 = 0
   private let disk = LibraryDisk()
   init() {
+    let arguments = ProcessInfo.processInfo.arguments
+    if arguments.contains("--ui-testing"), arguments.contains("--reset-ui-library") {
+      // URLSession outlives the process. A fresh test library must reject
+      // transfers from the previous fixture, just like switching accounts.
+      UserDefaults.standard.set(UUID().uuidString, forKey: Self.scopeKey)
+    }
+    downloadScope = UserDefaults.standard.string(forKey: Self.scopeKey)
     server = UserDefaults.standard.string(forKey: "server") ?? "https://tab1.net"
     budgetGB = UserDefaults.standard.object(forKey: "budgetGB") as? Double ?? 1
     root = URL.applicationSupportDirectory.appending(
@@ -263,8 +275,8 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
     monitor.start(queue: DispatchQueue(label: "tab1.network"))
   }
   func load() async {
-    if ready { return }
     if let loading { await loading.value; return }
+    if ready { return }
     let reset = ProcessInfo.processInfo.arguments.contains("--ui-testing")
       && ProcessInfo.processInfo.arguments.contains("--reset-ui-library")
     let work = Task {
@@ -273,6 +285,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       appTopics = topics
       usedBytes = bytes
       ready = true
+      await BackgroundDownloads.shared.recoverArticles(in: self)
     }
     loading = work
     await work.value
@@ -312,20 +325,35 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       catch { lastError = error.localizedDescription }
     }
   }
+  @ObservationIgnored private var unwrittenArticles: [String: ArticleHandoff] = [:]
   func persist() {
     pendingDownloadSave?.cancel()
     pendingDownloadSave = nil
     guard ready else { return }
+    WatchCompanion.shared.changed()
+    let articles = unwrittenArticles.filter { library.entries[$0.key]?.article != nil }
+    let pushObserver = StoryPush.shared.saveObserver(entries: library.entries)
     persistence.save(library.snapshot, to: root.appending(path: "library.json"),
-                     onSaved: StoryPush.shared.saveObserver(entries: library.entries)) { [weak self] message in
+                     onSaved: { [weak self] at in
+      pushObserver?(at)
+      guard !articles.isEmpty else { return }
+      for trace in articles.values { trace.confirmSave(at: at) }
+      Task { @MainActor in
+        guard let self else { return }
+        for (id, trace) in articles where self.unwrittenArticles[id] === trace {
+          self.unwrittenArticles.removeValue(forKey: id)
+        }
+      }
+    }) { [weak self] message in
       Task { @MainActor in self?.lastError = "Could not save the offline library: \(message)" }
     }
   }
   func flushPersistence() async {
     if pendingDownloadSave != nil { persist() }
     await persistence.flush()
+    await StoryPush.shared.flushWrites()
   }
-  func request<T: Decodable>(_ route: String, body: JSONValue? = nil) async throws -> T {
+  func request<T: Decodable & Sendable>(_ route: String, body: JSONValue? = nil) async throws -> T {
     if route.hasPrefix("account/") && server != "https://tab1.net" { throw URLError(.unsupportedURL) }
     guard let url = URL(string: server + "/api/companion/" + route) else { throw URLError(.badURL) }
     let epoch = connectionEpoch
@@ -334,13 +362,19 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
     req.setValue("ios", forHTTPHeaderField: "X-Tab1-Platform")
     req.timeoutInterval = ["sync", "cards", "create"].contains(route) ? 20 : 90
     req.setValue("Bearer " + (await credential()), forHTTPHeaderField: "Authorization")
+    let decoded: T = try await Self.send(req, body: body)
+    guard epoch == connectionEpoch else { throw CancellationError() }
+    return decoded
+  }
+  @concurrent private static func send<T: Decodable & Sendable>(_ request: URLRequest, body: JSONValue?) async throws -> T {
+    var req = request
     if let body {
       req.httpMethod = "POST"
       req.setValue("application/json", forHTTPHeaderField: "Content-Type")
       req.httpBody = try JSONEncoder().encode(body)
     }
     let (data, response) = try await URLSession.shared.data(for: req)
-    guard epoch == connectionEpoch else { throw CancellationError() }
+    try Task.checkCancellation()
     guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
       let value = try? JSONDecoder().decode(JSONValue.self, from: data)
       throw NSError(
@@ -350,9 +384,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
             ? value!["error"].string : "The server could not complete this request."
         ])
     }
-    let decoded = try await Task.detached { try JSONDecoder().decode(T.self, from: data) }.value
-    guard epoch == connectionEpoch else { throw CancellationError() }
-    return decoded
+    return try JSONDecoder().decode(T.self, from: data)
   }
   private var creatingProfile: Task<Void, Error>?
   func ensureProfile() async throws {
@@ -476,14 +508,18 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
   }
 
   private func switchLibrary(to folder: String) async {
+    await load()
+    let previousScope = downloadScope
+    unwrittenArticles.removeAll()
     StoryPush.shared.accountChanged()
     switchingLibrary = true
+    newlyCollectedForRefresh.removeAll()
     lastExitCheck = nil
     defer { switchingLibrary = false }
     connectionEpoch += 1
     downloadScope = UUID().uuidString
-    UserDefaults.standard.set(downloadScope, forKey: "tab1.downloadScope")
-    await BackgroundDownloads.shared.cancelAccountTasks()
+    UserDefaults.standard.set(downloadScope, forKey: Self.scopeKey)
+    await BackgroundDownloads.shared.cancelAccountTasks(previousScope: previousScope)
     while busy || syncing != nil { try? await Task.sleep(for: .milliseconds(50)) }
     await fileWork?.value
     fileWork = nil
@@ -545,6 +581,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       do {
         let result: SyncResponse = try await request(
           "claim", body: .object(["code": .string(code)]))
+        UserDefaults.standard.set(UUID().uuidString, forKey: "tab1.watchPairing")
         await saveCredential(result.token ?? "")
         library.settings = result.settings ?? .object([:])
         library.baseline = library.settings
@@ -575,6 +612,18 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
     scrollSync = Task {
       do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
       if online { try? await sync() }
+    }
+  }
+  func applyWatchReads(_ reads: [WatchRead]) {
+    var changed = false
+    for read in reads where library.reading[read.id]?.read != true {
+      let story = library.entries[read.id]?.story ?? Story(title: read.title, link: read.id, source: read.source)
+      updateReading(story, read: true, saved: nil)
+      changed = true
+    }
+    if changed {
+      persist()
+      if online { Task { try? await sync() } }
     }
   }
   func markRead(_ ids: Set<String>) {
@@ -623,16 +672,24 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
     guard !busy, !switchingLibrary else { return }
     Task { await refresh(download: automatic) }
   }
-  func refreshInBackground(leavingApp: Bool = false) async -> Bool {
+  func refreshInBackground(leavingApp: Bool = false) async -> UIBackgroundFetchResult {
     await load()
-    guard !Task.isCancelled, !switchingLibrary else { return false }
-    // Hand cached work to the background session even if sync stalls, fails, or
-    // iOS grants only a short execution window. The session waits for connectivity.
-    async let cached: Void = queueCachedArticles()
+    guard !Task.isCancelled, !switchingLibrary else { return .failed }
+    let epoch = connectionEpoch
+    let oldCards = library.cards
+    let discoveries = discoveredStories
+    let previousFiles = changedStoryFiles
+    async let cached: Void = queueCachedArticles(firstAttemptsOnly: true)
     let updated = await refreshBackgroundCards(leavingApp: leavingApp)
     await cached
-    if !Task.isCancelled { await BackgroundDownloads.shared.logQueue("background check ended") }
-    return updated && !Task.isCancelled
+    guard epoch == connectionEpoch, !Task.isCancelled else { return .failed }
+    if !updated && automatic { await queueCachedArticles(firstAttemptsOnly: false) }
+    guard epoch == connectionEpoch, !Task.isCancelled else { return .failed }
+    let changed = oldCards != library.cards || discoveredStories != discoveries || previousFiles != changedStoryFiles
+    let result: UIBackgroundFetchResult = updated ? (changed ? .newData : .noData) : .failed
+    DownloadDiagnostics.shared.event("Background story check: cards changed=\(oldCards != library.cards), new stories=\(discoveredStories - discoveries), changed story files=\(changedStoryFiles - previousFiles), result=\(result.diagnosticName)", retaining: .discovery)
+    await BackgroundDownloads.shared.logQueue("background check ended")
+    return epoch == connectionEpoch && !Task.isCancelled ? result : .failed
   }
 
   private func refreshBackgroundCards(leavingApp: Bool) async -> Bool {
@@ -643,7 +700,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       let epoch = connectionEpoch
       let updated = await currentRefresh.value
       guard updated, !Task.isCancelled, epoch == connectionEpoch, !switchingLibrary else { return false }
-      if needsDownloads && automatic { await downloadEntries() }
+      if needsDownloads && automatic { await downloadEntries(background: true) }
       return !Task.isCancelled
     }
     guard automatic || needsRefreshRetry else {
@@ -663,24 +720,25 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       }
       lastExitCheck = .now
     }
-    return await refresh(download: automatic, refreshWeather: false)
+    return await refresh(download: automatic, refreshWeather: false, background: true)
   }
-  @discardableResult func refresh(download: Bool = true, refreshWeather: Bool = true) async -> Bool {
+  @discardableResult func refresh(download: Bool = true, refreshWeather: Bool = true, background: Bool = false) async -> Bool {
     await load()
     guard !Task.isCancelled, !switchingLibrary else { return false }
     if let currentRefresh { return await currentRefresh.value }
     currentRefreshDownloads = download
-    let work = Task { await performRefresh(download: download, refreshWeather: refreshWeather) }
+    let work = Task { await performRefresh(download: download, refreshWeather: refreshWeather, background: background) }
     currentRefresh = work
     return await withTaskCancellationHandler {
       await work.value
     } onCancel: { work.cancel() }
   }
-  private func performRefresh(download: Bool, refreshWeather: Bool) async -> Bool {
+  private func performRefresh(download: Bool, refreshWeather: Bool, background: Bool) async -> Bool {
     retryTask?.cancel()
     retryTask = nil
     lastError = nil
     defer {
+      newlyCollectedForRefresh.removeAll()
       currentRefresh = nil
       BackgroundRefresh.schedule(online: online)
       if refreshAfterCurrent {
@@ -703,7 +761,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       let requestedSettings = library.settings
       var cardRequest: [String: JSONValue] = [
         "settings": requestedSettings, "appTopics": .array(appTopics.sorted().map { .string($0) })]
-      if server == "https://tab1.net" { cardRequest["storyPush"] = StoryPush.shared.configuration(enabled: automatic) }
+      if server == "https://tab1.net" { cardRequest["storyPush"] = StoryPush.shared.configuration(enabled: automatic, entries: library.entries) }
       let snapshot: Snapshot = try await request("cards", body: .object(cardRequest))
       if cardRequest["storyPush"] != nil {
         DownloadDiagnostics.shared.event("Story push registration confirmed=\(snapshot.pushRegistered == true), automatic=\(automatic)")
@@ -723,29 +781,31 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
             story.summary = existing?.story.summary
           }
           cards[index].items[item] = story
-          if existing == nil { newlyDiscovered += 1 }
+          if existing == nil {
+            newlyDiscovered += 1
+            newlyCollectedForRefresh[story.id] = "new from cards"
+          }
           library.collect(story, group: FeedGroup(card: cards[index]))
         }
       }
-      DownloadDiagnostics.shared.event("Cards received: \(cards.count) cards, \(newlyDiscovered) newly discovered stories")
+      DownloadDiagnostics.shared.event("Cards received: \(cards.count) cards, \(newlyDiscovered) newly discovered stories", retaining: .discovery)
       if let pending = snapshot.pendingStories, automatic {
+        let missingBodies = pending.reduce(0) { $0 + (library.entries[$1.id]?.article == nil ? 1 : 0) }
+        DownloadDiagnostics.shared.event("Server pending stories=\(pending.count), missing article body=\(missingBodies), already in library=\(pending.count - missingBodies)", retaining: .discovery)
         StoryPush.shared.pendingLinks = Set(pending.map(\.id))
         for story in pending where library.entries[story.id] == nil {
+          newlyCollectedForRefresh[story.id] = "new from server pending"
           library.collect(story)
         }
       }
+      discoveredStories += newlyCollectedForRefresh.count
       library.cards = cards
       library.settings = mergePreferences(base: requestedSettings, local: library.settings, remote: snapshot.settings)
       library.catalogue = snapshot.catalogue
       let oldPhoto = library.backdrop?["url"].string
       library.backdrop = snapshot.backdrop
-      if let remote = snapshot.backdrop?["url"].string,
-        remote != oldPhoto || library.backdropFile == nil, let url = URL(string: remote)
-      {
-        await BackgroundDownloads.shared.enqueue(
-          url: url, token: nil,
-          descriptor: DownloadDescriptor(story: "_backdrop", kind: "backdrop", remote: remote))
-      }
+      if oldPhoto != snapshot.backdrop?["url"].string { library.backdropFile = nil }
+      if !background { await queueBackdropIfNeeded() }
       if !LocalWeather.shared.enabled { library.weather = snapshot.weather ?? .null }
       needsRefreshRetry = !online
       retryDelay = 5
@@ -755,7 +815,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       async let weather: Void = refreshWeather ? LocalWeather.shared.refresh() : ()
       if download {
         stage = "queueing files"
-        await downloadEntries()
+        await downloadEntries(background: background)
         DownloadDiagnostics.shared.event("Card download pass ended: pending articles=\(pendingStoryDownloads), cancelled=\(Task.isCancelled)")
       }
       await weather
@@ -763,7 +823,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       return true
     } catch {
       let failure = error as NSError
-      DownloadDiagnostics.shared.event("Refresh interrupted at \(stage): \(failure.domain) \(failure.code)")
+      DownloadDiagnostics.shared.event("Refresh interrupted at \(stage): \(failure.domain) \(failure.code)", retaining: .discovery)
       if error is CancellationError || (failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled) {
         if automatic && !switchingLibrary { needsRefreshRetry = true }
         message = library.cards.isEmpty ? "Pull to refresh" : "Showing your saved library"
@@ -787,13 +847,17 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       return false
     }
   }
-  private var downloadCandidates: [String] {
+  private func downloadCandidates() async -> [String] {
+    await Self.downloadCandidates(in: library.snapshot, pending: StoryPush.shared.pendingLinks)
+  }
+  @concurrent private static func downloadCandidates(in library: Library, pending: Set<String>) async -> [String] {
     let current = library.cards.flatMap(\.items).map(\.id)
     let saved = library.entries.keys.filter { library.reading[$0]?.saved == true }
     let upgrades = library.entries.values.filter { $0.article?.needsImageUpgrade == true }.map(\.id)
     let cutoff = Date.now.addingTimeInterval(-7 * 86400)
     let repairs = library.entries.values.filter { ($0.error != nil || $0.article == nil) && $0.collected > cutoff }.map(\.id)
-    return Array(NSOrderedSet(array: current + saved + Array(StoryPush.shared.pendingLinks) + upgrades + repairs)) as? [String] ?? current
+    var seen = Set<String>()
+    return (current + saved + Array(pending) + upgrades + repairs).filter { seen.insert($0).inserted }
   }
 
   var pendingStoryDownloads: Int { pendingArticles(includeRetries: true) }
@@ -809,31 +873,37 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
 
   var downloadedStoryCount: Int { library.entries.values.count { $0.article != nil } }
 
-  func downloadEntries() async {
-    let ids = downloadCandidates
+  private func downloadEntries(background: Bool) async {
+    let epoch = connectionEpoch
+    let ids = await downloadCandidates()
+    guard !Task.isCancelled, epoch == connectionEpoch, !switchingLibrary else { return }
     beginScheduling()
     defer { schedulingDepth -= 1 }
-    let epoch = connectionEpoch
+    if background || UIApplication.shared.applicationState == .background {
+      await queueCachedArticles(firstAttemptsOnly: true)
+    }
     for id in ids {
       if Task.isCancelled || switchingLibrary || connectionEpoch != epoch { return }
       await Task.yield()
-      await download(id, automaticRetry: true)
+      await download(id, automaticRetry: true, background: background)
     }
     await withFileWork { await self.prune() }
     persist()
   }
-  private func queueCachedArticles() async {
+  private func queueCachedArticles(firstAttemptsOnly: Bool) async {
     guard automatic else { return }
     let epoch = connectionEpoch
-    for id in downloadCandidates {
+    for id in await downloadCandidates() {
       guard automatic, !Task.isCancelled, !switchingLibrary, connectionEpoch == epoch else { return }
       guard let entry = library.entries[id] else { continue }
-      await queueArticle(entry, automaticRetry: true)
+      if firstAttemptsOnly && (entry.article != nil || entry.failures?["article"] != nil || entry.retryAfter?["article"] != nil) { continue }
+      if entry.article == nil { await queueArticle(entry, automaticRetry: true) }
     }
   }
 
   private func queueArticle(_ entry: Entry, automaticRetry: Bool) async {
     guard entry.article == nil || entry.article?.needsImageUpgrade == true else { return }
+    if automaticRetry && entry.blocksAutomaticArticleRetry { return }
     let after = automaticRetry ? entry.retryAfter?["article"] : nil
     let earliest = DownloadRetry.legacyRetryDate(message: entry.failures?["article"] ?? entry.error, after: after)
     guard earliest != nil || (after ?? .distantPast) <= .now else { return }
@@ -843,8 +913,12 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
     let epoch = connectionEpoch
     let token = await credential()
     guard epoch == connectionEpoch, !Task.isCancelled else { return }
-    await BackgroundDownloads.shared.enqueue(url: url, token: token,
-      descriptor: DownloadDescriptor(story: entry.id, kind: "article"), earliest: earliest)
+    var descriptor = DownloadDescriptor(story: entry.id, kind: "article")
+    if entry.article != nil { descriptor.articleOrigin = "extraction upgrade" }
+    else if entry.failures?["article"] != nil || entry.retryAfter?["article"] != nil { descriptor.articleOrigin = "previous article failure" }
+    else if let origin = newlyCollectedForRefresh[entry.id] { descriptor.articleOrigin = origin }
+    else { descriptor.articleOrigin = "existing unsaved article" }
+    await BackgroundDownloads.shared.enqueue(url: url, token: token, descriptor: descriptor, earliest: earliest)
   }
 
   func downloadStatus(_ id: String) -> String? {
@@ -865,16 +939,17 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
       await download(id)
     }
   }
-  func download(_ id: String, automaticRetry: Bool = false) async {
+  func download(_ id: String, automaticRetry: Bool = false, background: Bool = false) async {
     guard let entry = library.entries[id] else { return }
     beginScheduling()
     defer { schedulingDepth -= 1 }
-    await queueArticle(entry, automaticRetry: automaticRetry)
+    let deferImages = background || UIApplication.shared.applicationState == .background
+    if !deferImages || entry.article == nil { await queueArticle(entry, automaticRetry: automaticRetry) }
     if !automaticRetry || (entry.retryAfter?["comments"] ?? .distantPast) <= .now,
       entry.discussion == nil || entry.failures?["comments"] != nil {
       await downloadComments(id)
     }
-    await queueImages(id, automaticRetry: automaticRetry)
+    if !deferImages { await queueImages(id, automaticRetry: automaticRetry) }
     if !automaticRetry && online { _ = try? await refreshSummary(entry.story) }
   }
   func refreshSummary(_ story: Story, background: Bool = false) async throws -> StorySummary {
@@ -911,10 +986,40 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
         url: url, token: await credential(), descriptor: DownloadDescriptor(story: id, kind: "comments"))
     }
   }
-  func queueImages(_ id: String, automaticRetry: Bool = true) async {
+  private func queueBackdropIfNeeded() async {
+    guard UIApplication.shared.applicationState != .background, library.backdropFile == nil,
+          let remote = library.backdrop?["url"].string, let url = URL(string: remote) else { return }
+    await BackgroundDownloads.shared.enqueue(url: url, token: nil,
+      descriptor: DownloadDescriptor(story: "_backdrop", kind: "backdrop", remote: remote))
+  }
+
+  func resumeForegroundImages() async {
+    await load()
+    let epoch = connectionEpoch
+    await BackgroundDownloads.shared.resumeForegroundImageTransfers()
+    guard !Task.isCancelled, !switchingLibrary, epoch == connectionEpoch else { return }
+    await queueBackdropIfNeeded()
+    guard automatic else { return }
+    let missing = await Self.missingImages(in: library.entries)
+    for id in missing {
+      await Task.yield()
+      guard automatic, !Task.isCancelled, !switchingLibrary, epoch == connectionEpoch,
+            UIApplication.shared.applicationState == .active else { return }
+      await queueImages(id)
+    }
+  }
+
+  @concurrent private static func missingImages(in entries: [String: Entry]) async -> [String] {
+    entries.values.compactMap { entry in
+      entry.requiredImages.isSubset(of: entry.assets.keys) ? nil : entry.id
+    }
+  }
+
+  private func queueImages(_ id: String, automaticRetry: Bool = true) async {
     guard let entry = library.entries[id] else { return }
     let images = (entry.article?.images ?? []) + [entry.story.image].compactMap { $0 }
     for remote in Set(images) where entry.assets[remote] == nil {
+      guard !Task.isCancelled, UIApplication.shared.applicationState != .background else { return }
       if automaticRetry, (entry.retryAfter?["image:" + remote] ?? .distantPast) > .now { continue }
       guard let url = URL(string: remote, relativeTo: URL(string: server))?.absoluteURL,
         ["http", "https"].contains(url.scheme ?? "")
@@ -924,14 +1029,19 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
         descriptor: DownloadDescriptor(story: id, kind: "image", remote: remote))
     }
   }
-  func receiveDownload(_ descriptor: DownloadDescriptor, file: URL, status: Int, mime: String?)
+  func installRecoveredArticle(_ descriptor: DownloadDescriptor, from file: URL, handoff: ArticleHandoff) async {
+    await applyDownload(descriptor, file: file, status: 200, mime: nil, handoff: handoff)
+  }
+
+  func receiveDownload(_ descriptor: DownloadDescriptor, file: URL, status: Int, mime: String?, handoff: ArticleHandoff? = nil)
     async
   {
     await load()
     await withFileWork {
-      await self.applyDownload(descriptor, file: file, status: status, mime: mime)
-      await self.disk.discard(file)
+      await self.applyDownload(descriptor, file: file, status: status, mime: mime, handoff: handoff)
+      if handoff?.directory == nil { await self.disk.discard(file) }
     }
+    if descriptor.kind == "article", descriptor.scope == downloadScope { await queueImages(descriptor.story) }
   }
 
   // Keep quota checks, eviction and installation ordered while the UI remains interactive.
@@ -945,12 +1055,12 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
     await work.value
   }
 
-  private func applyDownload(_ descriptor: DownloadDescriptor, file: URL, status: Int, mime: String?) async {
+  private func applyDownload(_ descriptor: DownloadDescriptor, file: URL, status: Int, mime: String?, handoff: ArticleHandoff?) async {
     guard descriptor.scope == downloadScope, !switchingLibrary else { return }
     let backdrop = descriptor.kind == "backdrop"
     if backdrop {
       guard descriptor.remote == library.backdrop?["url"].string else { return }
-    } else if library.entries[descriptor.story] == nil { return }
+    } else if library.entries[descriptor.story] == nil && handoff?.directory == nil { return }
     do {
       let bytes = try await disk.size(file)
       guard status == 200, bytes < 20_000_000,
@@ -967,6 +1077,9 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
         persistDownload()
         return
       }
+      if library.entries[descriptor.story] == nil, case .article(let article) = payload {
+        library.collect(Story(title: article.title, link: descriptor.story))
+      }
       guard var entry = library.entries[descriptor.story] else { return }
       switch payload {
       case .article(let article):
@@ -974,28 +1087,40 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
           savedFirstAttemptArticles += 1
         }
         if entry.article == nil { StoryPush.shared.installed(entry.id) }
+        if let handoff { unwrittenArticles[entry.id] = handoff }
+        if entry.article?.html != article.html || entry.article?.title != article.title || entry.article?.images != article.images {
+          changedStoryFiles += 1
+        }
         entry.article = article
         library.lastArticleDownload = .now
         uncheckedPayloadBytes += bytes
       case .comments(let discussion):
+        if entry.discussion?.comments != discussion.comments || entry.discussion?.total != discussion.total || entry.discussion?.complete != discussion.complete {
+          changedStoryFiles += 1
+        }
         entry.discussion = discussion
         uncheckedPayloadBytes += bytes
       case .image(let name):
         if let remote = descriptor.remote { entry.assets[remote] = name }
       }
+      if descriptor.kind == "article" { entry.automaticArticleRetryBlocked = false }
       entry.retryAfter?.removeValue(forKey: descriptor.failureKey)
       entry.failures?.removeValue(forKey: descriptor.failureKey)
       if descriptor.kind == "image" { entry.failures?.removeValue(forKey: "image") }
       entry.error = entry.failures?.values.sorted().first
       library.entries[descriptor.story] = entry
       persistDownload()
-      if descriptor.kind == "article" { await queueImages(descriptor.story) }
     } catch {
+      if error is DecodingError, let directory = handoff?.directory {
+        // A malformed response cannot be installed on a later launch.
+        await disk.discard(directory)
+      }
       if backdrop { lastError = "Could not save the daily photograph" }
       else { downloadFailed(descriptor, error: error.localizedDescription) }
     }
   }
-  func downloadFailed(_ descriptor: DownloadDescriptor, error: String, cooldown: TimeInterval = 3600) {
+  func downloadFailed(_ descriptor: DownloadDescriptor, error: String, cooldown: TimeInterval = 3600, terminal: Bool = false) {
+    if descriptor.kind == "article" { library.entries[descriptor.story]?.automaticArticleRetryBlocked = terminal }
     var dates = library.entries[descriptor.story]?.retryAfter ?? [:]
     dates[descriptor.failureKey] = Date.now.addingTimeInterval(cooldown)
     library.entries[descriptor.story]?.retryAfter = dates
@@ -1089,8 +1214,8 @@ enum Keychain {
   }
 }
 @MainActor enum BackgroundRefresh {
-  private static let refreshID = "tab1.dev.skynolimit.refresh"
-  private static let processingID = "tab1.dev.skynolimit.processing"
+  nonisolated private static let refreshID = "tab1.dev.skynolimit.refresh"
+  nonisolated private static let processingID = "tab1.dev.skynolimit.processing"
   private static var scheduling: Task<Void, Never>?
 
   static func logForegroundRequests() async {
@@ -1126,7 +1251,7 @@ enum Keychain {
       let success = await store.refreshInBackground()
       await store.flushPersistence()
       await next.value
-      finish(success && !Task.isCancelled && !store.needsRefreshRetry && store.lastError == nil)
+      finish(success != .failed && !Task.isCancelled && !store.needsRefreshRetry && store.lastError == nil)
     }
     task.expirationHandler = { @Sendable in
       work.cancel()
@@ -1142,11 +1267,11 @@ enum Keychain {
       automatic: defaults.object(forKey: "automatic") == nil || defaults.bool(forKey: "automatic"),
       retry: defaults.bool(forKey: "needsRefreshRetry"), online: online)
     let previous = scheduling
-    let work = Task {
+    let work = Task.detached(priority: .utility) {
       await previous?.value
       let scheduler = BGTaskScheduler.shared
       guard let plan else {
-        DownloadDiagnostics.shared.event("Cancelled pending scheduler requests: automatic downloads and refresh retry off")
+        await DownloadDiagnostics.shared.event("Cancelled pending scheduler requests: automatic downloads and refresh retry off")
         for id in [refreshID, processingID] { scheduler.cancel(taskRequestWithIdentifier: id) }
         return
       }
@@ -1160,16 +1285,16 @@ enum Keychain {
         if request.identifier != consumed,
            let existing = pending.first(where: { $0.identifier == request.identifier }),
            !BackgroundRefreshSchedule.shouldAdvance(pending: existing.earliestBeginDate, to: request.earliestBeginDate) {
-          DownloadDiagnostics.shared.event("Kept \(existing.identifier), eligible \(existing.earliestBeginDate?.ISO8601Format() ?? "immediately")")
+          await DownloadDiagnostics.shared.event("Kept \(existing.identifier), eligible \(existing.earliestBeginDate?.ISO8601Format() ?? "immediately")")
           continue
         }
         do {
           if #available(iOS 27, *) { try await scheduler.submitTaskRequest(request) }
           else { try scheduler.submit(request) }
-          DownloadDiagnostics.shared.event("Submitted \(request.identifier), eligible \(request.earliestBeginDate?.ISO8601Format() ?? "immediately")")
+          await DownloadDiagnostics.shared.event("Submitted \(request.identifier), eligible \(request.earliestBeginDate?.ISO8601Format() ?? "immediately")")
         } catch {
           let failure = error as NSError
-          DownloadDiagnostics.shared.event("Scheduler rejected \(request.identifier): \(failure.domain) \(failure.code)")
+          await DownloadDiagnostics.shared.event("Scheduler rejected \(request.identifier): \(failure.domain) \(failure.code)")
           homeLog.error("Could not schedule \(request.identifier, privacy: .public): \(error.localizedDescription, privacy: .public)")
         }
       }

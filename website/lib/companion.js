@@ -211,7 +211,19 @@ export function createCompanion({ directory, store = fileProfiles(directory), ac
           res,
           200,
           await memo("article:" + link, async () => {
-            return extractArticle(await fetchArticle(link), link);
+            let html;
+            try { html = await fetchArticle(link); }
+            catch (error) {
+              // A publisher refusal is an unavailable article. Generic gateway
+              // errors may lose their response body at the public proxy.
+              if (error.status === 502 && error.retryable === false) error.status = 422;
+              throw error;
+            }
+            try { return extractArticle(html, link); }
+            catch (error) {
+              if (error.status) throw error;
+              throw Object.assign(new Error("This publisher’s article could not be saved. Open the publisher website to read it."), { status: 422, retryable: false });
+            }
           }),
         );
       } else if (route === "comments" && req.method === "GET") {

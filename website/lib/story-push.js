@@ -44,6 +44,11 @@ export function storyPushService(store, loadCards, send, log = console.info) {
       const state = same ? previous : {};
       const tracksSaves = config.confirmSaves === true;
       const edition = tracksSaves ? collect(state.confirmSaves ? state : {}, cards) : null;
+      if (edition && Array.isArray(config.unavailable)) {
+        for (const id of config.unavailable.slice(0, 1000)) {
+          if (typeof id === "string" && /^[0-9a-f]{16}$/.test(id)) delete edition.pending[id];
+        }
+      }
       const fields = {
         key, token: config.token, environment: config.environment, revision: randomUUID(),
         topics: Array.isArray(topics) ? topics.filter(x => typeof x === "string").slice(0, 60) : [],
@@ -54,7 +59,9 @@ export function storyPushService(store, loadCards, send, log = console.info) {
         lastAccepted: state.lastAccepted ?? null,
       };
       if (previous) {
-        const result = await devices.updateOne({ _id: id, revision: previous.revision }, { $set: fields });
+        const update = { $set: fields };
+        if (!same) update.$unset = { firstAppliedReceipt: "", lastAppliedReceipt: "", totalArticlesAcknowledged: "" };
+        const result = await devices.updateOne({ _id: id, revision: previous.revision }, update);
         if (!result.modifiedCount) continue;
       } else {
         try { await devices.insertOne({ _id: id, ...fields }); }
@@ -70,9 +77,33 @@ export function storyPushService(store, loadCards, send, log = console.info) {
         !hashes.every(id => typeof id === "string" && /^[0-9a-f]{16}$/.test(id))) {
       throw Object.assign(new Error("Invalid story acknowledgements"), { status: 400 });
     }
-    const unset = Object.fromEntries(hashes.map(id => ["pending." + id, ""]));
-    await devices.updateOne({ key, confirmSaves: true }, { $unset: unset, $set: { revision: randomUUID() } });
-    return { ok: true };
+    const ids = [...new Set(hashes)];
+    const receipt = randomUUID();
+    for (;;) {
+      const device = await devices.findOne({ key, confirmSaves: true }, { projection: {
+        revision: 1, firstAppliedReceipt: 1,
+        pendingIds: { $map: { input: { $objectToArray: "$pending" }, in: "$$this.k" } },
+      } });
+      const receivedAt = new Date().toISOString();
+      if (!device) {
+        log("Story acknowledgement", JSON.stringify({ receipt, receivedAt, requested: ids.length, removed: 0, outcome: "no registration" }));
+        throw Object.assign(new Error("Refresh cards to register this device for saved article acknowledgements"), { status: 409 });
+      }
+      const pending = new Set(device.pendingIds);
+      const removed = ids.filter(id => pending.has(id));
+      const result = { receipt, receivedAt, requested: ids.length, removed: removed.length, remaining: pending.size - removed.length };
+      if (removed.length) {
+        const set = { revision: randomUUID(), lastAppliedReceipt: result };
+        if (!device.firstAppliedReceipt) set.firstAppliedReceipt = result;
+        const updated = await devices.updateOne({ _id: device._id, key, revision: device.revision }, {
+          $unset: Object.fromEntries(removed.map(id => ["pending." + id, ""])),
+          $inc: { totalArticlesAcknowledged: removed.length }, $set: set,
+        });
+        if (!updated.modifiedCount) continue;
+      }
+      log("Story acknowledgement", JSON.stringify(result));
+      return { ok: true, ...result };
+    }
   }
 
   async function check(device) {

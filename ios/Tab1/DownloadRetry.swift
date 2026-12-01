@@ -26,6 +26,7 @@ struct DownloadDescriptor: Codable {
   var retryAttempt: Int?
   var scope: String?
   var queuedAt: Date?
+  var articleOrigin: String?
   var retryHTTPStatus: Int?
   var retryTransportCode: Int?
   var key: String { "\(story)|\(kind)|\(remote ?? "")" }

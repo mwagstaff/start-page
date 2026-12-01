@@ -1,6 +1,51 @@
 import Foundation
 import UIKit
 
+// The receipt is written first. Renaming the URLSession file to "body" commits
+// the handoff before the delegate returns, without copying the article bytes.
+private struct ArticleReceipt: Codable {
+  let descriptor: DownloadDescriptor
+  let task: Int
+  let received: Date
+
+  static let root = URL.applicationSupportDirectory.appending(path:
+    ProcessInfo.processInfo.arguments.contains("--ui-testing") ? "ArticleInboxTests" : "ArticleInbox",
+    directoryHint: .isDirectory)
+
+  static func directory(for item: DownloadDescriptor) -> URL {
+    root.appending(path: fileID((item.scope ?? "") + "|" + item.story), directoryHint: .isDirectory)
+  }
+
+  @concurrent static func hasBody(in directory: URL) async -> Bool {
+    FileManager.default.fileExists(atPath: directory.appending(path: "body").path)
+  }
+
+  @concurrent static func read(from directory: URL) async throws -> Self {
+    try JSONDecoder().decode(Self.self, from: Data(contentsOf: directory.appending(path: "receipt.json")))
+  }
+
+  var directory: URL { Self.directory(for: descriptor) }
+  var body: URL { directory.appending(path: "body") }
+  var trace: ArticleHandoff {
+    ArticleHandoff(key: ArticleHandoff.key(descriptor, task: task), at: received, directory: directory)
+  }
+
+  func stage(_ source: URL) throws -> Bool {
+    let files = FileManager.default
+    if files.fileExists(atPath: body.path) { return false }
+    try files.createDirectory(at: directory, withIntermediateDirectories: true,
+                              attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+    var root = Self.root
+    var attributes = URLResourceValues()
+    attributes.isExcludedFromBackup = true
+    try root.setResourceValues(attributes)
+    try JSONEncoder().encode(self).write(to: directory.appending(path: "receipt.json"), options: .atomic)
+    try files.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: source.path)
+    try files.moveItem(at: source, to: body)
+    return true
+  }
+}
+
 final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
   static let shared = BackgroundDownloads()
   var completion: (() -> Void)?
@@ -14,43 +59,131 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
       await operation()
     }
   }
-  private lazy var session: URLSession = {
-    let config = URLSessionConfiguration.background(withIdentifier: "tab1.dev.skynolimit.downloads")
+  // Inventory interrupted handoffs before connecting the delegate. Either operation
+  // can take time after suspension, especially with a large system transfer queue.
+  private static let connection = Task.detached(priority: .utility) {
+    let handoffs = Result { try previousHandoffs() }
+
+    let identifier = ProcessInfo.processInfo.arguments.contains("--ui-testing")
+      ? "tab1.dev.skynolimit.downloads.tests" : "tab1.dev.skynolimit.downloads"
+    let config = URLSessionConfiguration.background(withIdentifier: identifier)
     config.sessionSendsLaunchEvents = true
     config.allowsCellularAccess = true
     config.isDiscretionary = false
     config.httpMaximumConnectionsPerHost = 3
     // Keep the system resource timeout so a suspended or offline transfer can resume later.
-    return URLSession(configuration: config, delegate: self, delegateQueue: nil)
-  }()
-  @MainActor func cancelAccountTasks() async {
-    for task in await session.allTasks { task.cancel() }
-    activeKeys.removeAll()
+    let session = URLSession(configuration: config, delegate: BackgroundDownloads.shared, delegateQueue: nil)
+    return (session: session, handoffs: handoffs)
   }
-  func reconnect() { _ = session }
+  private var session: URLSession { get async { await Self.connection.value.session } }
+  @concurrent func cancelAccountTasks(previousScope: String?) async {
+    let session = await session
+    for task in await session.allTasks { task.cancel() }
+    await MainActor.run { activeKeys.removeAll() }
+    await withCheckedContinuation { continuation in
+      session.delegateQueue.addOperation {
+        let files = FileManager.default
+        let folders = (try? files.contentsOfDirectory(at: ArticleReceipt.root, includingPropertiesForKeys: nil)) ?? []
+        for folder in folders {
+          if let data = try? Data(contentsOf: folder.appending(path: "receipt.json")),
+             let item = try? JSONDecoder().decode(ArticleReceipt.self, from: data),
+             item.descriptor.scope == previousScope {
+            try? files.removeItem(at: folder)
+          }
+        }
+        continuation.resume()
+      }
+    }
+  }
+  // Capture the old process's receipts before reconnecting the delegate.
+  // New callbacks in this process own their own staged files.
+  private static func previousHandoffs() throws -> [URL] {
+    let files = FileManager.default
+    do {
+      return try files.contentsOfDirectory(at: ArticleReceipt.root, includingPropertiesForKeys: nil).filter { folder in
+        let names = try files.contentsOfDirectory(atPath: folder.path)
+        if names.contains("body") { return true }
+        // No delegate is connected yet. This stage stopped before the file move.
+        try files.removeItem(at: folder)
+        return false
+      }
+    } catch CocoaError.fileReadNoSuchFile { return [] }
+  }
+  func reconnect() { _ = Self.connection }
+
+  @concurrent private func removeHandoff(_ directory: URL) async throws {
+    try FileManager.default.removeItem(at: directory)
+  }
+
+  @MainActor func recoverArticles(in store: LibraryStore) async {
+    var recovered: [ArticleHandoff] = []
+    var alreadySaved = 0, discarded = 0, unreadable = 0
+    do {
+      for directory in try await Self.connection.value.handoffs.get() {
+        do {
+          let item = try await ArticleReceipt.read(from: directory)
+          guard item.directory.lastPathComponent == directory.lastPathComponent,
+                item.descriptor.scope == store.downloadScope else {
+            try await removeHandoff(directory)
+            discarded += 1
+            continue
+          }
+          if let article = store.library.entries[item.descriptor.story]?.article, !article.needsImageUpgrade {
+            try await removeHandoff(directory)
+            alreadySaved += 1
+            continue
+          }
+          let trace = item.trace
+          ArticleTimingLog.shared.append("Article recovery processing began " + trace.key, at: .now)
+          await store.installRecoveredArticle(item.descriptor, from: item.body, handoff: trace)
+          if await ArticleReceipt.hasBody(in: directory) || trace.confirmed {
+            recovered.append(trace)
+          } else { discarded += 1 }
+        } catch is DecodingError {
+          // Without a valid descriptor this file cannot be matched to a story.
+          try? await removeHandoff(directory)
+          discarded += 1
+        } catch {
+          unreadable += 1
+        }
+      }
+    } catch { unreadable += 1 }
+    if !recovered.isEmpty { store.persist(); await store.flushPersistence() }
+    let saved = recovered.count { $0.confirmed }
+    DownloadDiagnostics.shared.event("Article handoff recovery: recovered=\(saved), already saved=\(alreadySaved), discarded=\(discarded), uncommitted=\(recovered.count - saved), unreadable=\(unreadable)", retaining: .discovery)
+  }
   // Register surviving system tasks before creating new ones, once per process.
   @MainActor private lazy var restoration = Task { @MainActor in
     await restoreSessionTasks()
   }
   @MainActor func restoreActivity() async { await restoration.value }
   @MainActor private func restoreSessionTasks() async {
-    for task in await session.allTasks where task.state != .completed && task.state != .canceling {
-      guard let descriptor = descriptor(for: task) else { continue }
+    let tasks = await describedTasks()
+    for (index, pair) in tasks.enumerated() {
+      if index.isMultiple(of: 32) { await Task.yield() }
+      let (task, descriptor) = pair
+      guard task.state != .completed && task.state != .canceling else { continue }
       guard descriptor.scope == LibraryStore.shared.downloadScope else { task.cancel(); continue }
       activeKeys.insert(descriptor.key)
       LibraryStore.shared.trackDownload(descriptor)
     }
     DownloadDiagnostics.shared.event("Restored \(activeKeys.count) system transfers")
   }
-  @MainActor func logQueue(_ occasion: String) async {
-    let tasks = await session.allTasks
+  @concurrent private func describedTasks() async -> [(URLSessionTask, DownloadDescriptor)] {
+    await session.allTasks.compactMap { task in
+      guard let item = descriptor(for: task) else { return nil }
+      return (task, item)
+    }
+  }
+  @concurrent func logQueue(_ occasion: String) async {
+    let scope = await LibraryStore.shared.downloadScope
+    let tasks = await describedTasks()
     var first = 0, retries = 0, deferred = 0, images = 0, comments = 0
     let now = Date.now
     var next: Date?
     var oldestFirst: Date?
     var reasons: [String: Int] = [:]
-    for task in tasks where task.state != .completed && task.state != .canceling {
-      guard let item = descriptor(for: task), item.scope == LibraryStore.shared.downloadScope else { continue }
+    for (task, item) in tasks where task.state != .completed && task.state != .canceling && item.scope == scope {
       switch item.kind {
       case "article":
         if (item.retryAttempt ?? 0) > 0 {
@@ -72,7 +205,7 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
       }
     }
     let causes = reasons.keys.sorted().map { "\($0)=\(reasons[$0] ?? 0)" }.joined(separator: ", ")
-    DownloadDiagnostics.shared.event("System queue (\(occasion)): articles first attempt=\(first) (oldest known submission=\(oldestFirst?.ISO8601Format() ?? "unknown")), retry=\(retries) (future earliest start=\(deferred), next=\(next?.ISO8601Format() ?? "none")), images=\(images), comments=\(comments), article retry causes: \(causes.isEmpty ? "none" : causes)")
+    await DownloadDiagnostics.shared.event("System queue (\(occasion)): articles first attempt=\(first) (oldest known submission=\(oldestFirst?.ISO8601Format() ?? "unknown")), retry=\(retries) (future earliest start=\(deferred), next=\(next?.ISO8601Format() ?? "none")), images=\(images), comments=\(comments), article retry causes: \(causes.isEmpty ? "none" : causes)")
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
@@ -80,10 +213,13 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
     let start = metrics.transactionMetrics.first?.requestStartDate
     let end = metrics.transactionMetrics.last?.responseEndDate
     let callback = Date.now
+    if item.kind == "article", let end {
+      ArticleTimingLog.shared.append("Article last byte " + ArticleHandoff.key(item, task: task.taskIdentifier), at: end)
+    }
     handle {
       guard item.scope == LibraryStore.shared.downloadScope else { return }
       DownloadDiagnostics.shared.networkTiming(kind: item.kind, attempt: (item.retryAttempt ?? 0) + 1,
-                                              start: start, end: end, callback: callback)
+                                              queued: item.queuedAt, start: start, end: end, callback: callback)
     }
   }
 
@@ -93,10 +229,18 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
   }
   @MainActor func enqueue(url: URL, token: String?, descriptor: DownloadDescriptor, earliest: Date? = nil) async {
     let scope = LibraryStore.shared.downloadScope
+    await LibraryStore.shared.load()
     await restoreActivity()
     guard scope == LibraryStore.shared.downloadScope, !LibraryStore.shared.switchingLibrary else { return }
     var descriptor = descriptor
     descriptor.scope = LibraryStore.shared.downloadScope
+    guard !activeKeys.contains(descriptor.key) else { return }
+    if descriptor.kind == "article" {
+      let directory = ArticleReceipt.directory(for: descriptor)
+      let staged = await ArticleReceipt.hasBody(in: directory)
+      guard !staged, scope == LibraryStore.shared.downloadScope, !LibraryStore.shared.switchingLibrary else { return }
+      if let article = LibraryStore.shared.library.entries[descriptor.story]?.article, !article.needsImageUpgrade { return }
+    }
     guard activeKeys.insert(descriptor.key).inserted else { return }
     var request = URLRequest(url: url)
     request.timeoutInterval = descriptor.kind == "comments" ? 90 : 45
@@ -112,17 +256,36 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
     activeKeys.insert(descriptor.key)
     LibraryStore.shared.trackDownload(descriptor)
     await submit(request, descriptor: descriptor, delay: delay)
+    if descriptor.kind == "article", (descriptor.retryAttempt ?? 0) == 0 {
+      DownloadDiagnostics.shared.transfer("article attempt 1 submitted", descriptor.articleOrigin ?? "origin unavailable")
+    }
     DownloadDiagnostics.shared.transfer(descriptor.kind, delay == nil ? "submitted" : "retry submitted")
   }
-  private func submit(
+  @concurrent private func submit(
     _ request: URLRequest, descriptor: DownloadDescriptor, delay: TimeInterval?
   ) async {
-    let task = session.downloadTask(with: request)
-    task.priority = descriptor.kind == "article" ? URLSessionTask.highPriority : URLSessionTask.defaultPriority
+    let task = await session.downloadTask(with: request)
+    if descriptor.kind == "article" && (descriptor.retryAttempt ?? 0) == 0 && descriptor.articleOrigin != "previous article failure" && descriptor.articleOrigin != "extraction upgrade" {
+      task.priority = URLSessionTask.highPriority
+    } else if ["image", "backdrop"].contains(descriptor.kind) {
+      task.priority = URLSessionTask.lowPriority
+    }
     task.taskDescription = String(
       data: (try? JSONEncoder().encode(descriptor)) ?? Data(), encoding: .utf8)
     if let delay { task.earliestBeginDate = Date(timeIntervalSinceNow: delay) }
+    let (scope, state) = await MainActor.run { (LibraryStore.shared.downloadScope, UIApplication.shared.applicationState) }
+    guard descriptor.scope == scope else { task.cancel(); return }
+    if ["image", "backdrop"].contains(descriptor.kind), state == .background { return }
     task.resume()
+  }
+
+  @concurrent func resumeForegroundImageTransfers() async {
+    for task in await session.allTasks where task.state == .suspended {
+      guard let item = descriptor(for: task), ["image", "backdrop"].contains(item.kind) else { continue }
+      guard !Task.isCancelled, await UIApplication.shared.applicationState != .background else { return }
+      guard item.scope == (await LibraryStore.shared.downloadScope) else { continue }
+      task.resume()
+    }
   }
   @MainActor private func finish(_ descriptor: DownloadDescriptor, failed: Bool) {
     guard descriptor.scope == LibraryStore.shared.downloadScope else { return }
@@ -135,7 +298,7 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
   @MainActor private func fail(
     _ descriptor: DownloadDescriptor, request: URLRequest?,
     message: String, delay: TimeInterval?, cooldown: TimeInterval = 3600,
-    httpStatus: Int? = nil, transportCode: Int? = nil
+    httpStatus: Int? = nil, transportCode: Int? = nil, terminal: Bool = false
   ) async {
     guard descriptor.scope == LibraryStore.shared.downloadScope else { return }
     if let delay, let request {
@@ -145,7 +308,7 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
       next.retryAttempt = (descriptor.retryAttempt ?? 0) + 1
       await start(request, descriptor: next, delay: delay)
     } else {
-      LibraryStore.shared.downloadFailed(descriptor, error: message, cooldown: cooldown)
+      LibraryStore.shared.downloadFailed(descriptor, error: message, cooldown: cooldown, terminal: terminal)
       finish(descriptor, failed: true)
     }
   }
@@ -156,9 +319,26 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
     guard let descriptor = descriptor(for: downloadTask) else { return }
     let response = downloadTask.response as? HTTPURLResponse
     let status = response?.statusCode ?? 0
+    let receipt = descriptor.kind == "article" && status == 200
+      ? ArticleReceipt(descriptor: descriptor, task: downloadTask.taskIdentifier, received: .now) : nil
+    let handoff = receipt?.trace ?? (descriptor.kind == "article" ? ArticleHandoff(key: ArticleHandoff.key(descriptor, task: downloadTask.taskIdentifier), at: .now) : nil)
+    if let handoff {
+      ArticleTimingLog.shared.append("Article file handed to tab1 " + handoff.key + " HTTP=\(status)", at: handoff.at)
+    }
     let request = downloadTask.originalRequest
-    let copy = URL.temporaryDirectory.appending(path: UUID().uuidString)
-    do { try FileManager.default.moveItem(at: location, to: copy) } catch {
+    let copy = receipt?.body ?? URL.temporaryDirectory.appending(path: UUID().uuidString)
+    do {
+      if let receipt {
+        guard try receipt.stage(location) else { return }
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--ui-testing"),
+           ProcessInfo.processInfo.arguments.contains("--hold-staged-article") {
+          handle { DownloadDiagnostics.shared.event("Test article staged for relaunch") }
+          return
+        }
+        #endif
+      } else { try FileManager.default.moveItem(at: location, to: copy) }
+    } catch {
       handle {
         await LibraryStore.shared.load()
         await self.fail(
@@ -168,8 +348,9 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
       return
     }
     handle {
+      if let handoff { ArticleTimingLog.shared.append("Article processing began " + handoff.key, at: .now) }
       await LibraryStore.shared.load()
-      guard descriptor.scope == LibraryStore.shared.downloadScope else { try? FileManager.default.removeItem(at: copy); return }
+      guard descriptor.scope == LibraryStore.shared.downloadScope else { try? FileManager.default.removeItem(at: receipt?.directory ?? copy); return }
       if status != 200 {
         let payload = await Task.detached(priority: .utility) {
           defer { try? FileManager.default.removeItem(at: copy) }
@@ -187,10 +368,11 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
           retryAfter: response?.value(forHTTPHeaderField: "Retry-After"))
         let message = payload?.error ?? "Download failed (HTTP \(status))."
         await self.fail(descriptor, request: request, message: message, delay: delay,
-                  cooldown: [403, 404, 410, 422].contains(status) ? 86400 : 3600, httpStatus: status)
+                  cooldown: [403, 404, 410, 422].contains(status) ? 86400 : 3600, httpStatus: status,
+                  terminal: payload?.retryable == false || (payload?.retryable == nil && [403, 404, 410, 413, 422].contains(status)))
       } else {
         await LibraryStore.shared.receiveDownload(
-          descriptor, file: copy, status: status, mime: response?.mimeType)
+          descriptor, file: copy, status: status, mime: response?.mimeType, handoff: handoff)
         let entry = LibraryStore.shared.library.entries[descriptor.story]
         self.finish(descriptor, failed: entry == nil || entry?.failures?[descriptor.failureKey] != nil)
       }
@@ -226,8 +408,8 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
     Task {
       await writes?.value
       await LibraryStore.shared.flushPersistence()
+      await DownloadDiagnostics.shared.flush()
       await MainActor.run {
-        DownloadDiagnostics.shared.flush()
         self.completion?()
         self.completion = nil
       }
@@ -276,7 +458,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     work = Task {
       if identifier != .invalid {
         let success = await store.refreshInBackground(leavingApp: true)
-        DownloadDiagnostics.shared.event("Background entry check finished: success=\(success)")
+        DownloadDiagnostics.shared.event("Background entry check finished: result=\(success.diagnosticName)")
       } else {
         DownloadDiagnostics.shared.event("No execution time for background entry check")
       }

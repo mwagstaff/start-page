@@ -19,7 +19,16 @@ import UIKit
           let stored = try? JSONDecoder().decode([Batch].self, from: data) else { return [] }
     return stored.filter { $0.received.timeIntervalSinceNow > -48 * 3600 }
   }()
-  private func persist() { defaults.set(try? JSONEncoder().encode(batches), forKey: batchKey) }
+  private let writes = DispatchQueue(label: "tab1.story-push-batches", qos: .utility)
+  private func persist() {
+    writes.async { [batches, batchKey] in
+      UserDefaults.standard.set(try? JSONEncoder().encode(batches), forKey: batchKey)
+    }
+  }
+
+  func flushWrites() async {
+    await withCheckedContinuation { done in writes.async { done.resume() } }
+  }
 
   // The development-signed Release build uses sandbox. Distribution and App
   // Store builds use production, including when Apple strips the profile.
@@ -34,9 +43,11 @@ import UIKit
     return "sandbox"
   }()
 
-  func configuration(enabled: Bool) -> JSONValue? {
+  func configuration(enabled: Bool, entries: [String: Entry]) -> JSONValue? {
     guard let token = defaults.string(forKey: tokenKey) else { return nil }
-    return .object(["token": .string(token), "environment": .string(environment), "enabled": .bool(enabled), "confirmSaves": .bool(true)])
+    let unavailable = pendingLinks.filter { entries[$0]?.blocksAutomaticArticleRetry == true }.prefix(1000)
+      .map { JSONValue.string(String(fileID($0).prefix(16))) }
+    return .object(["unavailable": .array(unavailable), "token": .string(token), "environment": .string(environment), "enabled": .bool(enabled), "confirmSaves": .bool(true)])
   }
 
   func registered(_ data: Data) {
@@ -50,26 +61,36 @@ import UIKit
   func received(_ payload: [AnyHashable: Any], completion: @escaping (UIBackgroundFetchResult) -> Void) {
     let store = LibraryStore.shared
     let callbackBatch = (payload["batch"] as? String).flatMap(UUID.init(uuidString:))?.uuidString.lowercased() ?? "unknown"
-    DownloadDiagnostics.shared.event("Remote notification callback batch=\(callbackBatch)")
-    guard store.automatic, store.server == "https://tab1.net", !store.switchingLibrary,
-          let raw = payload["batch"] as? String, let uuid = UUID(uuidString: raw),
-          let hashes = payload["stories"] as? [String], !hashes.isEmpty, hashes.count <= 100,
-          hashes.allSatisfy({ $0.count == 16 && $0.allSatisfy(\.isHexDigit) }) else {
+    let diagnostics = DownloadDiagnostics.shared
+    diagnostics.event("Remote notification callback batch=\(callbackBatch), automatic=\(store.automatic), tab1 server=\(store.server == "https://tab1.net"), switching library=\(store.switchingLibrary)", retaining: .push)
+    guard store.automatic, store.server == "https://tab1.net", !store.switchingLibrary else {
       completion(.noData)
       return
     }
-    let id = uuid.uuidString.lowercased()
-    guard !batches.contains(where: { $0.id == id }) else { completion(.noData); return }
+    guard callbackBatch != "unknown", let hashes = payload["stories"] as? [String],
+          !hashes.isEmpty, hashes.count <= 100,
+          hashes.allSatisfy({ $0.count == 16 && $0.allSatisfy(\.isHexDigit) }) else {
+      diagnostics.event("Invalid story push payload batch=\(callbackBatch)", retaining: .push)
+      completion(.noData)
+      return
+    }
+    let id = callbackBatch
+    guard !batches.contains(where: { $0.id == id }) else {
+      diagnostics.event("Duplicate story push batch=\(id)", retaining: .push)
+      completion(.noData)
+      return
+    }
     batches.removeAll { $0.received.timeIntervalSinceNow < -48 * 3600 }
     batches.append(Batch(id: id, received: .now, pending: Set(hashes),
                          awaitingReopen: UIApplication.shared.applicationState != .active))
     persist()
-    DownloadDiagnostics.shared.event("Story push received batch=\(id), discovered=\(payload["discovered"] as? String ?? "?"), sent=\(payload["sent"] as? String ?? "?"), tracked=\(hashes.count), total=\(payload["total"] as? Int ?? hashes.count)")
+    DownloadDiagnostics.shared.event("Story push received batch=\(id), discovered=\(payload["discovered"] as? String ?? "?"), sent=\(payload["sent"] as? String ?? "?"), tracked=\(hashes.count), total=\(payload["total"] as? Int ?? hashes.count)", retaining: .push)
     let scope = store.downloadScope
     var completed = false
     func finish(_ result: UIBackgroundFetchResult) {
       guard !completed else { return }
       completed = true
+      DownloadDiagnostics.shared.event("Story push check ended batch=\(id), result=\(result.diagnosticName)", retaining: .push)
       completion(result)
     }
     var timeout: Task<Void, Never>?
@@ -78,17 +99,15 @@ import UIKit
       guard !Task.isCancelled, store.automatic, scope == store.downloadScope else {
         timeout?.cancel(); finish(.noData); return
       }
-      let previous = store.library.updated
-      let ok = await store.refreshInBackground()
+      let result = await store.refreshInBackground()
       await store.flushPersistence()
       timeout?.cancel()
-      DownloadDiagnostics.shared.event("Story push check ended batch=\(id), success=\(ok)")
-      finish(ok ? (previous != store.library.updated ? .newData : .noData) : .failed)
+      finish(result)
     }
     timeout = Task {
       do { try await Task.sleep(for: .seconds(25)) } catch { return }
       work.cancel()
-      DownloadDiagnostics.shared.event("Story push time budget reached batch=\(id)")
+      DownloadDiagnostics.shared.event("Story push time budget reached batch=\(id)", retaining: .push)
       finish(.failed)
     }
   }
@@ -116,6 +135,15 @@ import UIKit
   private var savedLinks: Set<String> = []
   private var acknowledgement: Task<Void, Never>?
 
+  private struct Receipt: Decodable {
+    let ok: Bool
+    let receipt: String?
+    let receivedAt: String?
+    let requested: Int?
+    let removed: Int?
+    let remaining: Int?
+  }
+
   private func enqueueAcknowledgements(_ links: Set<String>, scope: String?) {
     savedLinks.formUnion(links)
     guard !savedLinks.isEmpty, acknowledgement == nil else { return }
@@ -127,13 +155,23 @@ import UIKit
         let group = Set(savedLinks.prefix(500))
         let hashes = group.map { JSONValue.string(String(fileID($0).prefix(16))) }
         do {
-          let _: JSONValue = try await store.request("story-ack", body: .object(["saved": .array(hashes)]))
+          let response: Receipt = try await store.request("story-ack", body: .object(["saved": .array(hashes)]))
           guard scope == store.downloadScope else { return }
+          guard response.ok else {
+            DownloadDiagnostics.shared.event("Server declined saved article acknowledgement, submitted=\(group.count)", retaining: .receipt)
+            return
+          }
           savedLinks.subtract(group)
           pendingLinks.subtract(group)
-          DownloadDiagnostics.shared.event("Server acknowledged saved articles=\(group.count)")
+          if let receipt = response.receipt, let received = response.receivedAt, let requested = response.requested,
+             let removed = response.removed, let remaining = response.remaining {
+            DownloadDiagnostics.shared.event("Saved article receipt=\(receipt), server time=\(received), requested=\(requested), removed from pending=\(removed), remaining=\(remaining)", retaining: .receipt)
+          } else {
+            DownloadDiagnostics.shared.event("Saved article acknowledgement returned OK, submitted=\(group.count), server removal count unavailable", retaining: .receipt)
+          }
         } catch {
-          DownloadDiagnostics.shared.event("Saved article acknowledgements deferred until next library save")
+          let failure = error as NSError
+          DownloadDiagnostics.shared.event("Saved article acknowledgement deferred, submitted=\(group.count), awaiting submission=\(savedLinks.count), error=\(failure.domain) \(failure.code)", retaining: .receipt)
           return
         }
       }
@@ -156,8 +194,9 @@ import UIKit
   }
 
   func activated() {
+    guard batches.contains(where: \.awaitingReopen) else { return }
     for i in batches.indices where batches[i].awaitingReopen {
-      DownloadDiagnostics.shared.event("Story push batch=\(batches[i].id), saved before reopen=\(batches[i].savedBeforeReopen), tracked=\(batches[i].saved + batches[i].pending.count)")
+      DownloadDiagnostics.shared.event("Story push batch=\(batches[i].id), saved before reopen=\(batches[i].savedBeforeReopen), tracked=\(batches[i].saved + batches[i].pending.count)", retaining: .push)
       batches[i].reopened = .now
       batches[i].awaitingReopen = false
     }
@@ -172,5 +211,16 @@ import UIKit
     batches = []
     candidateLinks = []
     persist()
+  }
+}
+
+extension UIBackgroundFetchResult {
+  var diagnosticName: String {
+    switch self {
+    case .newData: return "newData"
+    case .noData: return "noData"
+    case .failed: return "failed"
+    @unknown default: return "unknown"
+    }
   }
 }

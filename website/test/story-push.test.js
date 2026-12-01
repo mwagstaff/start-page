@@ -53,7 +53,9 @@ test("personalized batches survive restarts, deduplicate and respect cooldown an
     await svc.register("key", token, ["science"], cards);
     const initial = await svc.register("key", confirming, ["science"], cards);
     assert.deepEqual(initial.pendingStories.map(x => x.link), cards[0].items.map(x => x.link));
-    await svc.acknowledge("key", storyHashes(cards));
+    const initialReceipt = await svc.acknowledge("key", storyHashes(cards));
+    assert.equal(initialReceipt.removed, initial.pendingStories.length);
+    assert.equal(initialReceipt.remaining, 0);
     await svc.scan();
     const edition = [{ items: [{ link: "https://example.org/missed" }, { link: "https://example.org/saved" }] }];
     cards[0].items = edition[0].items;
@@ -66,9 +68,12 @@ test("personalized batches survive restarts, deduplicate and respect cooldown an
     cards[0].items = [];
     const polled = await svc.register("key", confirming, ["science"], cards);
     assert.equal(polled.pendingStories.length, 2);
-    await svc.acknowledge("another-device", [missed]);
-    await svc.acknowledge("key", [saved]);
-    await svc.acknowledge("key", [saved]);
+    await assert.rejects(svc.acknowledge("another-device", [missed]), { status: 409 });
+    const concurrent = await Promise.all([
+      svc.acknowledge("key", [saved, saved]), worker().acknowledge("key", [saved]),
+    ]);
+    assert.deepEqual(concurrent.map(x => x.removed).sort(), [0, 1]);
+    assert.ok(concurrent.every(x => x.requested === 1 && x.remaining === 1));
     await worker().scan();
     assert.equal(sent.at(-1), first);
     await devices.updateOne({}, { $set: { nextSend: new Date(0) } });
@@ -76,7 +81,11 @@ test("personalized batches survive restarts, deduplicate and respect cooldown an
     assert.deepEqual(sent.at(-1).stories, [missed]);
     assert.notEqual(sent.at(-1).batch, first.batch);
     assert.equal(sent.length, 3);
-    await svc.acknowledge("key", [missed]);
+    const finalReceipt = await svc.acknowledge("key", [missed]);
+    const record = await devices.findOne();
+    assert.equal(record.firstAppliedReceipt.receipt, initialReceipt.receipt);
+    assert.equal(record.lastAppliedReceipt.receipt, finalReceipt.receipt);
+    assert.equal(record.totalArticlesAcknowledged, initial.pendingStories.length + 2);
     await devices.updateOne({}, { $set: { nextSend: new Date(0) } });
     cards[0].items = edition[0].items;
     await worker().scan();

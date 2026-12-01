@@ -31,7 +31,7 @@ struct Story: Codable, Identifiable, Hashable {
   var source: String?
   var id: String { link }
 }
-struct Card: Codable, Identifiable {
+struct Card: Codable, Identifiable, Equatable {
   var id: String
   var title: String
   var items: [Story]
@@ -45,7 +45,7 @@ struct Article: Codable {
   var images: [String]
   var downloadedAt: String
 }
-struct Comment: Codable, Identifiable {
+struct Comment: Codable, Identifiable, Equatable {
   var id: String
   var parent: String?
   var depth: Int
@@ -137,6 +137,12 @@ struct Entry: Codable, Identifiable {
   var assets: [String: String] = [:]
   var error: String?
   var failures: [String: String]?
+  var automaticArticleRetryBlocked: Bool?
+  var blocksAutomaticArticleRetry: Bool {
+    if let automaticArticleRetryBlocked { return automaticArticleRetryBlocked }
+    // Earlier builds retained the reason but not the retry decision.
+    return ["The response is too large to save.", "This publisher’s article could not be saved. Open the publisher website to read it."].contains(failures?["article"] ?? "")
+  }
   var retryAfter: [String: Date]?
   var requiredImages: Set<String> { Set((article?.images ?? []) + [story.image].compactMap { $0 }) }
   var ready: Bool {
@@ -318,7 +324,7 @@ private extension URL {
   var isWebLink: Bool { ["https", "http"].contains(scheme?.lowercased() ?? "") && host != nil }
 }
 
-private func htmlText(_ html: String) -> String {
+func htmlText(_ html: String) -> String {
   var text = html.replacingOccurrences(
     of: "(?i)<(?:br\\s*/?|/p|/div|/pre|/li)>", with: "\n", options: .regularExpression
   ).replacingOccurrences(of: "<[^>]*>", with: "", options: .regularExpression)

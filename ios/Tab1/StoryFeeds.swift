@@ -293,24 +293,32 @@ private final class PassedHeadlines {
   var indices: [String: Int] = [:]
   var firstVisible: Int?
   var scrolling = false
-  var viewport = CGRect.zero
+  var top: CGFloat = 0
   func setOrder(_ ids: [String]) {
     order = ids
     indices = Dictionary(ids.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
-    reset()
+    firstVisible = nil
   }
-  func first(in rect: CGRect) -> Int? {
-    frames.compactMap { rect.intersects($0.value) ? indices[$0.key] : nil }.min()
+  func firstBelow(_ edge: CGFloat) -> Int? {
+    frames.compactMap { $0.value.maxY > edge ? indices[$0.key] : nil }.min()
   }
-  func moved(to next: CGRect) -> Set<String> {
-    let previous = viewport
-    viewport = next
-    guard scrolling, next.minY != previous.minY, let current = first(in: next) else { return [] }
+  func moved(to edge: CGFloat) -> Set<String> {
+    let previous = top
+    top = edge
+    guard scrolling, edge != previous else { return [] }
+    let current = firstBelow(edge)
     defer { firstVisible = current }
-    guard next.minY > previous.minY, previous.height == next.height,
-          let start = firstVisible ?? first(in: previous), start < current else { return [] }
-    // A fast flick can skip rendering intermediate lazy rows entirely.
-    return Set(order[start..<current])
+    guard edge > previous else { return [] }
+
+    // A card footer or section heading may be the only thing at the edge.
+    // Count the exiting row even if the next lazy row hasn't appeared yet.
+    var passed = Set(frames.compactMap { id, frame in
+      frame.maxY > previous && frame.maxY <= edge && indices[id] != nil ? id : nil
+    })
+    if let start = firstVisible ?? firstBelow(previous), let current, start < current {
+      passed.formUnion(order[start..<current])
+    }
+    return passed
   }
   func reset() {
     firstVisible = nil
@@ -326,13 +334,15 @@ private struct FeedScrollTracking: ViewModifier {
   let ids: [String]
 
   func body(content: Content) -> some View {
-    content.onScrollGeometryChange(for: CGRect.self) { $0.visibleRect } action: { _, rect in
-      let passed = tracker.moved(to: rect)
+    content.onScrollGeometryChange(for: CGFloat.self) {
+      $0.contentOffset.y + $0.contentInsets.top
+    } action: { _, edge in
+      let passed = tracker.moved(to: edge)
       if !passed.isEmpty { store.markScrolledRead(passed) }
     }
-    .onScrollPhaseChange { _, phase, context in
+    .onScrollPhaseChange { _, phase in
       if enabled && readWhenPassed && (phase == .interacting || phase == .decelerating) {
-        if !tracker.scrolling { tracker.firstVisible = tracker.first(in: context.geometry.visibleRect) }
+        if !tracker.scrolling { tracker.firstVisible = tracker.firstBelow(tracker.top) }
         tracker.scrolling = true
       } else {
         tracker.reset()
@@ -363,10 +373,16 @@ private struct FeedStory: View {
         .tint(store.library.reading[story.id]?.read == true ? Color.secondary : Color.indigo)
     }
     .id(story.id)
-    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(tracker.space)) } action: { frame in
-      tracker.frames[story.id] = frame
+    .background {
+      GeometryReader { geometry in
+        Color.clear
+          .onAppear { tracker.frames[story.id] = geometry.frame(in: .named(tracker.space)) }
+          .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(tracker.space)) } action: { frame in
+            tracker.frames[story.id] = frame
+          }
+          .onDisappear { tracker.frames.removeValue(forKey: story.id) }
+      }
     }
-    .onDisappear { tracker.frames.removeValue(forKey: story.id) }
   }
 }
 
