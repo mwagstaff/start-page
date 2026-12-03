@@ -323,7 +323,7 @@ final class BackgroundDownloads: NSObject, URLSessionDownloadDelegate, @unchecke
       ? ArticleReceipt(descriptor: descriptor, task: downloadTask.taskIdentifier, received: .now) : nil
     let handoff = receipt?.trace ?? (descriptor.kind == "article" ? ArticleHandoff(key: ArticleHandoff.key(descriptor, task: downloadTask.taskIdentifier), at: .now) : nil)
     if let handoff {
-      ArticleTimingLog.shared.append("Article file handed to tab1 " + handoff.key + " HTTP=\(status)", at: handoff.at)
+      ArticleTimingLog.shared.append("Article file handed to Tab1 " + handoff.key + " HTTP=\(status)", at: handoff.at)
     }
     let request = downloadTask.originalRequest
     let copy = receipt?.body ?? URL.temporaryDirectory.appending(path: UUID().uuidString)

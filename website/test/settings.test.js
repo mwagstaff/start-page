@@ -9,7 +9,7 @@ test('validSettings keeps sensible cards and drops the rest', () => {
   const settings = validSettings({
     v: 1,
     tabs: {
-      home: { cards: [{ id: 'ai', hidden: true, limit: 4 }, { id: 'ai' }, { id: 'tech', limit: 99, extra: 'x' }, { id: 7 }, null, { id: 'hn', hidden: 'yes', limit: 3.5 }] },
+      home: { cards: [{ id: 'ai', hidden: true, limit: 4 }, { id: 'ai' }, { id: 'tech', limit: 101, extra: 'x' }, { id: 7 }, null, { id: 'hn', hidden: 'yes', limit: 3.5 }] },
       junk: { cards: 'nope' },
     },
   });

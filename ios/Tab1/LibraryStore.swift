@@ -23,12 +23,9 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
   // Article and image transfers don't invalidate the lightweight feed index.
   private(set) var feedItems: [String: FeedItem] = [:]
   private(set) var hiddenThisVisit: Set<String> = []
-  private(set) var excludedFromLatest: Set<String> = []
 
-  func beginFeedVisit(latest: Bool) {
+  func beginFeedVisit() {
     hiddenThisVisit = Set(reading.compactMap { $0.value.read ? $0.key : nil })
-    // Keep Latest's allocation while the reader browses its overflow.
-    if latest { excludedFromLatest = hiddenThisVisit }
   }
   func showUnread(_ id: String) {
     hiddenThisVisit.remove(id)
@@ -80,7 +77,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
     revision = value.revision
     updated = value.updated
     lastArticleDownload = value.lastArticleDownload
-    beginFeedVisit(latest: true)
+    beginFeedVisit()
   }
   var snapshot: Library {
     Library(cards: cards, entries: entries, settings: settings, baseline: baseline,
@@ -458,7 +455,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
           library.reading[key] = value
         }
         if library.cards.isEmpty {
-          library.beginFeedVisit(latest: true)
+          library.beginFeedVisit()
         } else {
           library.reconcileUnread()
         }
@@ -498,7 +495,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
     library.baseline = library.settings
     library.revision = response.revision
     library.reading = response.reading
-    library.beginFeedVisit(latest: true)
+    library.beginFeedVisit()
     library.pending = [:]
     for (key, state) in response.reading where state.saved && library.entries[key] == nil {
       if let story = state.story { library.collect(story) }
@@ -586,7 +583,7 @@ let homeLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "tab1", category
         library.settings = result.settings ?? .object([:])
         library.baseline = library.settings
         library.reading = result.reading
-        library.beginFeedVisit(latest: true)
+        library.beginFeedVisit()
         for (id, value) in result.reading where value.saved && library.entries[id] == nil {
           if let story = value.story { library.collect(story) }
         }

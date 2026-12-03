@@ -3,9 +3,10 @@ import SwiftUI
 
 private struct FeedContents {
   var cards: [Card] = []
-  var ids: Set<String> = []
-  var remaining: [FeedGroup: [String]] = [:]
-  @MainActor init(_ library: LiveLibrary, showRead: Bool) {
+  var groupsWithMore: Set<FeedGroup> = []
+  @MainActor init(_ library: LiveLibrary, showRead: Bool, expanded: [String: Int], search: String) {
+    var ids = Set<String>()
+    var remaining: [FeedGroup: [String]] = [:]
     let settings = library.settings["tabs"]["home"]["cards"].array
     var groupsByTitle: [String: FeedGroup] = [:]
     var groupsByID: [String: FeedGroup] = [:]
@@ -16,7 +17,7 @@ private struct FeedContents {
       let limit = settings.first { $0["id"].string == card.id }?["limit"].number
       let count = limit.flatMap { Int(exactly: $0) }.flatMap { $0 > 0 ? $0 : nil } ?? 8
       var latest: [Story] = []
-      for story in card.items where showRead || !library.excludedFromLatest.contains(story.id) {
+      for story in card.items where showRead || !library.hiddenThisVisit.contains(story.id) {
         guard ids.insert(story.id).inserted else { continue }
         latest.append(story)
         if latest.count == count { break }
@@ -32,6 +33,42 @@ private struct FeedContents {
       groupsByID[group.id] = canonical
       remaining[canonical, default: []].append(id)
     }
+    let current = Set(cards.map(\.id))
+    let historical = remaining.keys.filter { !current.contains($0.id) }.sorted { ($0.title, $0.id) < ($1.title, $1.id) }
+    cards += historical.map { Card(id: $0.id, title: $0.title, items: []) }
+    for index in cards.indices {
+      let group = FeedGroup(card: cards[index])
+      let candidates = remaining[group, default: []]
+      let limit = (current.contains(group.id) ? 0 : 8) + expanded[group.id, default: 0]
+      if search.isEmpty && candidates.count > limit { groupsWithMore.insert(group) }
+      if search.isEmpty && limit == 0 { continue }
+      let older = candidates.sorted {
+        let left = library.feedItems[$0]?.date ?? .distantPast
+        let right = library.feedItems[$1]?.date ?? .distantPast
+        return left == right ? $0 < $1 : left > right
+      }
+      let visible = search.isEmpty ? older.prefix(limit) : older[...]
+      cards[index].items += visible.compactMap { library.entries[$0]?.story }
+      if !search.isEmpty {
+        cards[index].items.removeAll { !$0.title.localizedCaseInsensitiveContains(search) }
+      }
+    }
+  }
+}
+
+private struct StoryCardStack<Content: View>: View {
+  @Environment(\.dynamicTypeSize) private var typeSize
+  let alignment: HorizontalAlignment
+  let spacing: CGFloat
+  @ViewBuilder let content: () -> Content
+
+  var body: some View {
+    // Measure the full card at accessibility sizes so expansion keeps its rows reachable.
+    if typeSize.isAccessibilitySize {
+      VStack(alignment: alignment, spacing: spacing, content: content)
+    } else {
+      LazyVStack(alignment: alignment, spacing: spacing, content: content)
+    }
   }
 }
 
@@ -40,7 +77,7 @@ private struct FeedCardHeader: View {
   let count: Int
   var body: some View {
     HStack {
-      Text(group.title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+      Text(group.title).fixedSize(horizontal: false, vertical: true).font(.title3.bold()).accessibilityAddTraits(.isHeader)
       if group.id.hasPrefix("app-") { Text("App only").font(.caption).foregroundStyle(.secondary) }
       Spacer()
       Text("\(count)").font(.caption).foregroundStyle(.secondary)
@@ -49,7 +86,8 @@ private struct FeedCardHeader: View {
 }
 
 struct HomeView: View {
-  let openArchive: (String?) -> Void
+  @AppStorage("moreStoriesCount") private var pageSize = 20
+  @State private var expanded: [String: Int] = [:]
   @Environment(LibraryStore.self) private var store
   @Environment(\.openURL) private var openURL
   @State private var search = ""
@@ -63,20 +101,19 @@ struct HomeView: View {
   @State private var tracker = PassedHeadlines()
   @State private var path = NavigationPath()
   var body: some View {
-    let edition = FeedContents(store.library, showRead: showRead)
-    let cards = (search.isEmpty ? edition.cards : store.library.cards).map { original in
-      var card = original
-      card.items = card.items.filter {
-        (showRead || !store.library.hiddenThisVisit.contains($0.id))
-          && (search.isEmpty || $0.title.localizedCaseInsensitiveContains(search))
-      }
-      return card
-    }
-    let hasUnreadLatest = edition.ids.contains { store.library.reading[$0]?.read != true }
+    let edition = FeedContents(store.library, showRead: showRead, expanded: expanded, search: search)
+    let cards = edition.cards
     NavigationStack(path: $path) {
       ScrollView {
         VStack(alignment: .leading, spacing: 12) {
-          HomeStatus()
+          HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 8) { HomeStatus() }
+            Spacer()
+            NavigationLink { DownloadDetails() } label: {
+              Label("Download details", systemImage: "info.circle").labelStyle(.iconOnly)
+                .frame(minWidth: 44, minHeight: 44)
+            }
+          }
           if !search.isEmpty {
             Button("Search the web", systemImage: "magnifyingglass") {
               if let url = webSearchURL(store.library.settings["search"], query: search) {
@@ -85,18 +122,18 @@ struct HomeView: View {
             }.disabled(!store.online)
           }
           if let error = store.lastError { Text(error).font(.footnote).foregroundStyle(.orange) }
-          if store.library.cards.isEmpty {
+          if cards.isEmpty {
             ContentUnavailableView(
               "Your day, in one place", systemImage: "newspaper",
               description: Text("Pull to refresh, or connect your website settings in Settings."))
           }
-          LazyVStack(
+          StoryCardStack(
             alignment: .leading,
             spacing: store.library.settings["density"].string == "compact" ? 12 : 22
           ) {
             ForEach(cards) { card in
               let items = card.items
-              let more = edition.remaining[FeedGroup(card: card)] != nil
+              let more = edition.groupsWithMore.contains(FeedGroup(card: card))
               if !items.isEmpty || (more && search.isEmpty) || card.failedSources?.isEmpty == false {
                 VStack(alignment: .leading, spacing: 8) {
                   FeedCardHeader(group: FeedGroup(card: card), count: items.count)
@@ -105,14 +142,16 @@ struct HomeView: View {
                     if story.id != items.last?.id { Divider() }
                   }
                   if more && search.isEmpty {
-                    Button("More stories", systemImage: "chevron.right") { openArchive(card.id) }
+                    Button("More stories", systemImage: "chevron.down") {
+                      expanded[card.id, default: 0] += max(1, min(100, pageSize))
+                    }
                       .frame(maxWidth: .infinity).padding(.vertical, 8)
                       .accessibilityIdentifier("more-" + card.id)
                   }
                   if let sources = card.failedSources, !sources.isEmpty {
                     let names = sources.formatted(.list(type: .and))
                     let hasOlderStories = card.items.contains { sources.contains($0.source ?? "") }
-                    Text("Couldn’t update \(names)." + (hasOlderStories ? " Showing previously fetched stories." : "")).font(.caption).foregroundStyle(
+                    Text("Couldn’t update \(names)." + (hasOlderStories ? " Showing previously fetched stories." : "")).font(.caption).fixedSize(horizontal: false, vertical: true).foregroundStyle(
                       .orange)
                   }
                 }.padding(store.library.settings["density"].string == "compact" ? 10 : 16).background(
@@ -124,10 +163,12 @@ struct HomeView: View {
                 }
               }
             }
-            if !hasUnreadLatest && store.library.cards.contains(where: { !$0.items.isEmpty }) && search.isEmpty {
-              let more = edition.remaining.values.contains { ids in ids.contains { store.library.reading[$0]?.read != true } }
-              if more || !showRead {
-                CaughtUpView(hasMore: more, action: { if more { openArchive(nil) } else { showRead = true } })
+            if !showRead && search.isEmpty && !store.library.feedItems.isEmpty
+              && cards.allSatisfy({ $0.items.isEmpty }) && edition.groupsWithMore.isEmpty {
+              ContentUnavailableView {
+                Label("You’re caught up", systemImage: "checkmark.circle")
+              } actions: {
+                Button("Show read stories") { showRead = true }
               }
             }
           }
@@ -142,14 +183,14 @@ struct HomeView: View {
       .scrollBounceBehavior(.always, axes: .vertical)
       .refreshable {
         tracker.reset()
-        store.library.beginFeedVisit(latest: true)
+        store.library.beginFeedVisit()
         store.requestHomeRefresh()
       }
       .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
         homeLog.notice("Home viewport width=\(Int(size.width)) height=\(Int(size.height)) cards=\(store.library.cards.count)")
       }
       .background { HomeBackdrop().allowsHitTesting(false) }
-        .navigationTitle("Latest")
+        .navigationTitle("Stories")
         .navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .top, spacing: 0) {
           if showingSearch {
@@ -271,19 +312,6 @@ private struct ReadFilter: View {
   }
 }
 
-private struct CaughtUpView: View {
-  let hasMore: Bool
-  let action: () -> Void
-  var body: some View {
-    ContentUnavailableView {
-      Label("You’re caught up", systemImage: "checkmark.circle")
-    } actions: {
-      Button(hasMore ? "Read more in All stories" : "Show read stories", action: action)
-        .buttonStyle(.bordered)
-    }
-  }
-}
-
 // Row positions are in scroll-content coordinates. Layout changes alone never
 // advance the reader. Only a user scroll moving a visible row past the top does.
 private final class PassedHeadlines {
@@ -382,95 +410,6 @@ private struct FeedStory: View {
           }
           .onDisappear { tracker.frames.removeValue(forKey: story.id) }
       }
-    }
-  }
-}
-
-struct AllStoriesView: View {
-  @Environment(LibraryStore.self) private var store
-  @Binding var path: NavigationPath
-  let firstGroup: String?
-  @AppStorage("showReadStories") private var showRead = false
-  @State private var tracker = PassedHeadlines()
-  var body: some View {
-    let edition = FeedContents(store.library, showRead: showRead)
-    let positions = Dictionary(edition.cards.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: min)
-    let sections = edition.remaining.keys.sorted {
-      let left = $0.id == firstGroup ? -1 : positions[$0.id] ?? Int.max
-      let right = $1.id == firstGroup ? -1 : positions[$1.id] ?? Int.max
-      return left == right ? ($0.title, $0.id) < ($1.title, $1.id) : left < right
-    }
-    let items = edition.remaining.mapValues { ids in
-      ids.sorted {
-        let left = store.library.feedItems[$0]?.date ?? .distantPast
-        let right = store.library.feedItems[$1]?.date ?? .distantPast
-        return left == right ? $0 < $1 : left > right
-      }
-    }
-    NavigationStack(path: $path) {
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: 0) {
-          ForEach(sections) { group in
-            let stories = items[group, default: []]
-            Section {
-              ForEach(stories, id: \.self) { id in
-                ArchiveRow(id: id, last: id == stories.last, tracker: tracker)
-              }
-            } header: {
-              FeedCardHeader(group: group, count: stories.count)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding([.horizontal, .top], 16).padding(.bottom, 6)
-              .background(.regularMaterial, in: UnevenRoundedRectangle(topLeadingRadius: 20, topTrailingRadius: 20))
-              .padding(.top, 12)
-            }
-          }
-        }.padding().coordinateSpace(name: tracker.space)
-      }
-      .modifier(FeedScrollTracking(tracker: tracker, enabled: path.isEmpty, ids: sections.flatMap { items[$0, default: []] }))
-      .scrollBounceBehavior(.always, axes: .vertical)
-      .refreshable {
-        tracker.reset()
-        store.library.beginFeedVisit(latest: false)
-        store.requestHomeRefresh()
-      }
-      .overlay {
-        if sections.isEmpty {
-          if !showRead && store.library.feedItems.keys.contains(where: { !edition.ids.contains($0) }) {
-            CaughtUpView(hasMore: false, action: { showRead = true })
-          } else {
-            ContentUnavailableView("No more stories yet", systemImage: "newspaper",
-              description: Text("Additional stories from your feeds appear here."))
-          }
-        }
-      }
-      .background { HomeBackdrop().allowsHitTesting(false) }
-      .navigationTitle("All stories")
-      .toolbar {
-        ToolbarItem(placement: .topBarLeading) { ReadFilter(showRead: $showRead) }
-        ToolbarItem(placement: .topBarTrailing) {
-          NavigationLink(value: "downloads") { Label("Download details", systemImage: "info.circle") }
-        }
-      }
-      .navigationDestination(for: String.self) { _ in DownloadDetails() }
-      .navigationDestination(for: ReaderRoute.self) { $0.reader }
-    }
-  }
-}
-
-private struct ArchiveRow: View {
-  @Environment(LibraryStore.self) private var store
-  let id: String
-  let last: Bool
-  let tracker: PassedHeadlines
-  var body: some View {
-    if let story = store.library.entries[id]?.story {
-      VStack(alignment: .leading, spacing: 8) {
-        FeedStory(story: story, tracker: tracker)
-        if !last { Divider() }
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.horizontal, 16).padding(.vertical, last ? 12 : 4)
-      .background(.regularMaterial, in: UnevenRoundedRectangle(bottomLeadingRadius: last ? 20 : 0, bottomTrailingRadius: last ? 20 : 0))
     }
   }
 }
@@ -644,9 +583,13 @@ struct PendingSummary: View {
 }
 struct StoryActions: View {
   @Environment(LibraryStore.self) private var store
+  @Environment(\.dynamicTypeSize) private var typeSize
   let story: Story
   var body: some View {
-    HStack {
+    let layout = typeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+      : AnyLayout(HStackLayout())
+    layout {
       if story.commentsUrl != nil { CommentsLink(story: story) }
       if (store.library.entries[story.id]?.story.summary ?? story.summary)?.isReady == true {
         NavigationLink(value: ReaderRoute(story: story, section: .summary)) {

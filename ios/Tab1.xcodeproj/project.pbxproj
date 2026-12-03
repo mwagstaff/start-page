@@ -465,7 +465,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = tab1;
+				INFOPLIST_KEY_CFBundleDisplayName = Tab1;
 				INFOPLIST_KEY_WKApplication = YES;
 				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = tab1.dev.skynolimit;
 				PRODUCT_BUNDLE_IDENTIFIER = tab1.dev.skynolimit.watchkitapp;
@@ -623,7 +623,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = tab1;
+				INFOPLIST_KEY_CFBundleDisplayName = Tab1;
 				INFOPLIST_KEY_WKApplication = YES;
 				INFOPLIST_KEY_WKCompanionAppBundleIdentifier = tab1.dev.skynolimit;
 				PRODUCT_BUNDLE_IDENTIFIER = tab1.dev.skynolimit.watchkitapp;

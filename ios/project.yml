@@ -43,15 +43,15 @@ targets:
     info:
       path: Tab1/Info.plist
       properties:
-        CFBundleDisplayName: tab1
+        CFBundleDisplayName: Tab1
         CFBundleShortVersionString: '1.0'
         CFBundleVersion: '1'
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSLocationWhenInUseUsageDescription: Show and save the forecast for your approximate location.
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
-        NSCameraUsageDescription: Scan a QR code from tab1 to connect your settings.
-        NSLocalNetworkUsageDescription: Connect to your tab1 development server for testing.
+        NSCameraUsageDescription: Scan a QR code from Tab1 to connect your settings.
+        NSLocalNetworkUsageDescription: Connect to your Tab1 development server for testing.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         BGTaskSchedulerPermittedIdentifiers: [tab1.dev.skynolimit.refresh, tab1.dev.skynolimit.processing]
@@ -82,7 +82,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: tab1.dev.skynolimit.watchkitapp
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: tab1
+        INFOPLIST_KEY_CFBundleDisplayName: Tab1
         INFOPLIST_KEY_WKCompanionAppBundleIdentifier: tab1.dev.skynolimit
         INFOPLIST_KEY_WKApplication: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

@@ -8,6 +8,7 @@ import WebKit
   init() { WatchCompanion.shared.start() }
   @AppStorage("showReadStories") private var showRead = false
   @AppStorage("readWhenPassed") private var scrollRead = true
+  @AppStorage("moreStoriesCount") private var moreStoriesCount = 20
   @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
   @State private var store = LibraryStore.shared
   @Environment(\.scenePhase) private var phase
@@ -32,6 +33,7 @@ import WebKit
           }
         }
       }.onChange(of: showRead) { WatchCompanion.shared.changed() }
+      .onChange(of: moreStoriesCount) { WatchCompanion.shared.changed() }
       .onChange(of: scrollRead) { WatchCompanion.shared.changed() }
       .task(id: phase) {
         if phase == .active { await store.resumeForegroundImages() }
@@ -60,33 +62,20 @@ import WebKit
 struct RootView: View {
   @Environment(LibraryStore.self) private var store
   @Environment(\.scenePhase) private var phase
-  @State private var archiveGroup: String?
-  @State private var archiveVisit = UUID()
-  @State private var selected = FeedTab.latest
-  @State private var archivePath = NavigationPath()
+  @State private var selected = FeedTab.stories
   var body: some View {
     TabView(selection: $selected) {
-      Tab("Latest", systemImage: "rectangle.grid.1x2", value: FeedTab.latest) {
-        HomeView { group in
-          archiveGroup = group
-          archiveVisit = UUID()
-          archivePath = NavigationPath()
-          selected = .archive
-        }
-      }
-      Tab("All stories", systemImage: "newspaper", value: FeedTab.archive) {
-        AllStoriesView(path: $archivePath, firstGroup: archiveGroup).id(archiveVisit)
-      }
+      Tab("Stories", systemImage: "newspaper", value: FeedTab.stories) { HomeView() }
       Tab("Saved", systemImage: "bookmark", value: FeedTab.saved) { SavedView() }
       Tab("Settings", systemImage: "slider.horizontal.3", value: FeedTab.settings) { SettingsView() }
     }.tint(.indigo)
-      .onChange(of: selected) { _, tab in store.library.beginFeedVisit(latest: tab == .latest) }
+      .onChange(of: selected) { store.library.beginFeedVisit() }
       .onChange(of: phase) { _, phase in
-        if phase == .background { store.library.beginFeedVisit(latest: selected == .latest) }
+        if phase == .background { store.library.beginFeedVisit() }
       }
   }
 }
-private enum FeedTab { case latest, archive, saved, settings }
+private enum FeedTab { case stories, saved, settings }
 
 private struct SummaryReader: View {
   @Environment(LibraryStore.self) private var store
@@ -536,6 +525,7 @@ private struct DownloadLogView: View {
 }
 
 struct SettingsView: View {
+  @AppStorage("moreStoriesCount") private var moreStoriesCount = 20
   @Environment(LibraryStore.self) private var store
   @AppStorage("readWhenOpened") private var readWhenOpened = true
   @AppStorage("readWhenPassed") private var readWhenPassed = true
@@ -565,7 +555,7 @@ struct SettingsView: View {
             }
           }
           Text(
-            "On tab1.net, choose Connect iPhone. Scan its QR code to sync settings, favourites and reading status."
+            "On Tab1.net, choose Connect iPhone. Scan its QR code to sync settings, favourites and reading status."
           ).font(.footnote).foregroundStyle(.secondary)
         }
         .disabled(store.accountActive)
@@ -589,6 +579,7 @@ struct SettingsView: View {
         }
         Section { NavigationLink("Cards, display and custom feeds") { PreferencesView() } }
         Section("Reading") {
+          Stepper("Stories per expansion: \(moreStoriesCount)", value: $moreStoriesCount, in: 1...100)
           Toggle("Mark as read when opened", isOn: $readWhenOpened)
           Toggle("Scroll to mark as read", isOn: $readWhenPassed)
         }
@@ -794,7 +785,7 @@ struct AppTopicsView: View {
       }
       Section {
         Text(
-          "Topics already shown on your homepage are not duplicated. Removing an extra topic stops collecting it; previously downloaded stories remain in Downloads until their normal expiry."
+          "Topics already shown on your homepage are not duplicated. Removing an extra topic stops new downloads for that topic. Previously downloaded articles stay on the Stories screen until they expire."
         )
         .font(.footnote).foregroundStyle(.secondary)
       }

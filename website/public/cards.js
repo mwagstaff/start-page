@@ -3,14 +3,12 @@
 
 import { MAX_CARD_ITEMS } from './settings.js';
 
-const MOBILE_DEFAULT_LIMIT = 10;
-
 export function storyCountControl(title, limit) {
   const options = Array.from({ length: MAX_CARD_ITEMS }, (_, index) => {
     const count = index + 1;
     return `<option value="${count}"${limit === count ? ' selected' : ''}>${count}</option>`;
   });
-  return `<label class="card-limit">Stories <select data-field="limit" aria-label="Stories for ${escapeHtml(title)}"><option value="">Auto (${MOBILE_DEFAULT_LIMIT} on mobile)</option>${options.join('')}</select></label>`;
+  return `<label class="card-limit">Stories <select data-field="limit" aria-label="Stories for ${escapeHtml(title)}"><option value="">Auto (${MAX_CARD_ITEMS})</option>${options.join('')}</select></label>`;
 }
 
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -40,8 +38,8 @@ function renderMeta(item, widget, now) {
     const label = item.comments != null ? `${item.comments} comments` : 'comments';
     parts.push(`<a class="comments-link" href="${escapeHtml(item.commentsUrl)}" target="_blank" rel="noopener" aria-label="${escapeHtml(`${label} on ${item.title}`)}">${label}</a>`);
   }
-  const state = item.summaryState ?? 'pending';
-  const summaryLabel = state === 'ready' ? 'Summary of ' : state === 'pending' ? 'Preparing summary automatically for ' : 'Summary unavailable for ';
+  const state = item.summaryState ?? 'checking';
+  const summaryLabel = state === 'ready' ? 'Summary of ' : state === 'pending' ? 'Preparing summary automatically for ' : state === 'checking' ? 'Checking summary status for ' : 'Summary unavailable for ';
   parts.push(`<button type="button" class="summary-link" ${state === 'ready' ? '' : 'disabled'} data-state="${state}" title="${escapeHtml(summaryLabel + item.title)}" aria-expanded="false" aria-label="${escapeHtml(summaryLabel + item.title)}" data-story="${escapeHtml(item.link)}" data-thread="${escapeHtml(item.commentsUrl)}" data-excerpt="${escapeHtml(item.excerpt)}">Summary</button>`);
   return parts.length ? `<div class="meta">${parts.join('<span aria-hidden="true"> · </span>')}</div>` : '';
 }
@@ -74,7 +72,7 @@ export function renderItem(item, widget, now, mobileOverflow) {
 // The × that removes a card (remove.js shows it once it can).
 const CLOSE_ICON = '<svg viewBox="0 0 12 12" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6"/></svg>';
 
-export function renderWidget(widget, now, mobileLimit = MOBILE_DEFAULT_LIMIT) {
+export function renderWidget(widget, now, mobileLimit = MAX_CARD_ITEMS) {
   const title = widget.link
     ? `<a href="${escapeHtml(widget.link)}" target="_blank" rel="noopener">${escapeHtml(widget.title)}</a>`
     : escapeHtml(widget.title);

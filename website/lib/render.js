@@ -83,7 +83,7 @@ export function renderPage({ tabs, activeTab, widgets, weather = null, backdrop 
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>tab1.net</title>
+  <title>Tab1.net</title>
   <meta name="color-scheme" content="light dark">
   <link rel="stylesheet" href="${asset('style.css', versions)}">
   <link rel="icon" href="${asset('favicon.svg', versions)}" type="image/svg+xml">
@@ -111,7 +111,7 @@ export function renderPage({ tabs, activeTab, widgets, weather = null, backdrop 
   <header class="masthead">
     <div class="wrap">
       <div class="title">
-        <a class="brand" href="/" aria-label="tab1.net home"><img class="brand-mark" src="${asset('logo-mark.svg', versions)}" alt="" width="32" height="24"><span class="brand-name">tab1<span>.net</span></span></a>
+        <a class="brand" href="/" aria-label="Tab1.net home"><img class="brand-mark" src="${asset('logo-mark.svg', versions)}" alt="" width="32" height="24"><span class="brand-name">Tab1<span>.net</span></span></a>
         <button class="customise-open" type="button" title="Choose your topics and sources" aria-expanded="false" aria-controls="setup-bar" hidden>${SETTINGS_ICON}<span>Customise</span></button>
       </div>
       <form class="search" action="https://www.google.com/search" method="get" target="_blank" rel="noopener" role="search">

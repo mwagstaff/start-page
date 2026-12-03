@@ -19,6 +19,7 @@ struct WatchGroup: Codable, Identifiable {
 }
 
 struct WatchEdition: Codable {
+  var moreStoriesCount: Int? = nil
   let scope: String
   let updated: Date?
   let showRead: Bool

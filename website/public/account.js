@@ -333,7 +333,7 @@ export async function renderAccount(panel) {
           if (
             route === "delete" &&
             !confirm(
-              "Permanently delete your tab1 account, synced homepage and reading activity from all devices?",
+              "Permanently delete your Tab1 account, synced homepage and reading activity from all devices?",
             )
           )
             return;

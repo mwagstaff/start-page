@@ -10,7 +10,7 @@ import { showFootball } from './football.js';
 import { searchProvider, updateSearchForm, validSearch } from './search.js';
 import { initMobileStories } from './mobile-stories.js';
 import { buildCards } from './stories.js';
-import { renderWidget } from './cards.js';
+import { relativeTime, renderWidget } from './cards.js';
 import { setTemperatureUnit, showWeather, shownWeather, temperatureUnit, unitForLocale } from './forecast.js';
 import { canRedo, canUndo, describeChange, loadHistory, moveTo, recordChange, saveHistory } from './history.js';
 import { DENSITIES, MAX_CARD_ITEMS, cardList, customFeedId, loadSettings, saveSettings } from './settings.js';
@@ -142,13 +142,25 @@ export function shownColumns() {
   return [...grid.children].map((column) => [...column.children].filter((el) => el.matches('.card')).map((card) => card.id));
 }
 
-function drawCards() {
+let lastCardSnapshot;
+function drawCards({ backgroundRefresh = false } = {}) {
   if (!grid || !feeds) return;
   // The suggested cards need the catalogue; until then, the server's stay.
   if (onSuggestedPage() && !catalogue) return;
   const layout = tabCards().filter((card) => !card.hidden);
   const cardLayout = layout.map((card) => ({ ...card, maxItems: card.limit }));
-  const html = buildCards(allWidgets(), cardLayout, feeds.defaultLimit, MAX_CARD_ITEMS).map((card, index) => renderWidget(card, undefined, cardLayout[index].limit)).join('');
+  const cards = buildCards(allWidgets(), cardLayout, feeds.defaultLimit, MAX_CARD_ITEMS);
+  const snapshot = JSON.stringify([cards, layout, arrangement()]);
+  const now = Date.now();
+  if (backgroundRefresh && snapshot === lastCardSnapshot) {
+    for (const time of grid.querySelectorAll('time[datetime]')) {
+      const age = relativeTime(time.dateTime, now);
+      if (time.textContent !== age) time.textContent = age;
+    }
+    return;
+  }
+  lastCardSnapshot = snapshot;
+  const html = cards.map((card, index) => renderWidget(card, now, cardLayout[index].limit)).join('');
   grid.dispatchEvent(new Event('cards:beforechange'));
   grid.classList.remove('packed');
   grid.innerHTML = html;
@@ -174,7 +186,7 @@ export async function refreshCustomFeeds() {
     if (before !== JSON.stringify(results[i])) changed = true;
     custom.set(feed.id, results[i]);
   });
-  if (changed) drawCards();
+  if (changed) drawCards({ backgroundRefresh: true });
 }
 
 // Loads (or reloads) the catalogue feeds the reader's profile uses, then redraws if any
@@ -192,7 +204,7 @@ export async function refreshProfileFeeds() {
   }
   if (JSON.stringify(loaded) === JSON.stringify(profileLoaded)) return;
   profileLoaded = loaded;
-  drawCards();
+  drawCards({ backgroundRefresh: true });
 }
 
 // The weather and photo can be turned off on the setup screen, and filling the screen with
@@ -261,7 +273,7 @@ export function show(data) {
     return;
   }
   shownVersion = data.version;
-  drawCards();
+  drawCards({ backgroundRefresh: true });
   // weather.js marks the page once it shows the reader's own forecast; leave that alone.
   if (document.querySelector('.weather') && data.weather && !document.body.dataset.localWeather) showWeather(data.weather);
 }

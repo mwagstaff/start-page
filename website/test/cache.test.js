@@ -56,8 +56,8 @@ test('concurrent refresh calls share one fetch round', async () => {
 });
 
 test('cards without their own limit use the configured default', () => {
-  const feed = { name: 'S', items: Array.from({ length: 25 }, (_, i) => item(`https://a/${i}`, '2026-10-01')) };
-  assert.equal(mergeItems({}, [feed]).length, 20);
+  const feed = { name: 'S', items: Array.from({ length: 125 }, (_, i) => item(`https://a/${i}`, '2026-10-01')) };
+  assert.equal(mergeItems({}, [feed]).length, 100);
   assert.equal(mergeItems({}, [feed], 8).length, 8);
   assert.equal(mergeItems({ limit: 3 }, [feed], 8).length, 3);
 });
@@ -104,7 +104,7 @@ test('buildCards follows the given layout order, limits and hidden cards', async
 });
 
 test('the snapshot sends spare items per source and keeps its version until something changes', async () => {
-  const many = (url) => Array.from({ length: 30 }, (_, i) => item(`${url}/${i}`, `2026-10-${String(30 - (i % 28)).padStart(2, '0')}T00:00:00Z`));
+  const many = (url) => Array.from({ length: 130 }, (_, i) => item(`${url}/${i}`, `2026-10-${String(30 - (i % 28)).padStart(2, '0')}T00:00:00Z`));
   const config = {
     defaultLimit: 6,
     tabs: [{ id: 'home', widgets: ['hn', 'tech'] }],
@@ -116,11 +116,11 @@ test('the snapshot sends spare items per source and keeps its version until some
   const cache = createCache(config, { log: quiet, fetch: async (url) => many(url) });
   await cache.refresh();
   const first = cache.snapshot();
-  assert.equal(first.widgets.hn.sources[0].items.length, 20 + 6);
-  assert.equal(first.widgets.tech.sources[0].items.length, 20 + 6);
+  assert.equal(first.widgets.hn.sources[0].items.length, 100 + 6);
+  assert.equal(first.widgets.tech.sources[0].items.length, 100 + 6);
   assert.equal(first.widgets.tech.maxPerSource, 2);
   assert.equal(cache.widget('hn').items.filter((i) => !i.extra).length, 12);
-  assert.equal(cache.widget('hn').items.length, 20); // with spares, for filling the screen
+  assert.equal(cache.widget('hn').items.length, 100); // with spares, for filling the screen
   await cache.refresh();
   assert.equal(cache.snapshot().version, first.version);
 });

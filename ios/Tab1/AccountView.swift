@@ -195,7 +195,7 @@ struct AccountView: View {
     else {
       throw NSError(
         domain: "tab1", code: 1,
-        userInfo: [NSLocalizedDescriptionKey: "This build needs the tab1 Google iOS client ID."])
+        userInfo: [NSLocalizedDescriptionKey: "This build needs the Tab1 Google iOS client ID."])
     }
     while let next = presenter.presentedViewController { presenter = next }
     GIDSignIn.sharedInstance.configuration = GIDConfiguration(clientID: ios, serverClientID: web)

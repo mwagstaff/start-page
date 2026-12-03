@@ -2775,8 +2775,14 @@ body:has(dialog[open]) > .keyboard-footer { display: none; }
 
 .summary-link { font: inherit; color: inherit; background: transparent; border: 0; padding: 0; cursor: pointer; }
 .summary-link:disabled { opacity: .65; cursor: default; }
-.summary-link[data-state="pending"]::after { content: ""; display: inline-block; width: .65em; height: .65em; margin-inline-start: .35em; border: 1px solid currentColor; border-inline-end-color: transparent; border-radius: 50%; animation: summary-spin 1s linear infinite; }
-@keyframes summary-spin { to { transform: rotate(360deg); } }
+.summary-link[data-state="pending"]::after { content: ""; display: inline-block; width: .65em; height: .65em; margin-inline-start: .35em; border: 1px solid currentColor; border-inline-end-color: transparent; border-radius: 50%; animation: summary-spin 1s steps(1, end) infinite; }
+/* Move the gap around the ring without a rotating compositor layer inside the glass card. */
+@keyframes summary-spin {
+  0%   { border-color: currentColor transparent currentColor currentColor; }
+  25%  { border-color: currentColor currentColor transparent currentColor; }
+  50%  { border-color: currentColor currentColor currentColor transparent; }
+  75%  { border-color: transparent currentColor currentColor currentColor; }
+}
 @media (prefers-reduced-motion: reduce) { .summary-link[data-state="pending"]::after { animation: none; } }
 .summary-link:enabled:hover, .summary-link:focus-visible { text-decoration: underline; }
 .story-summary { margin-block: .5rem; font-size: .9rem; line-height: 1.45; }

@@ -22,7 +22,7 @@ function setup({ fail = () => false } = {}) {
     fetch: async (url) => {
       fetched.push(url);
       if (fail(url)) throw new Error('HTTP 503');
-      return Array.from({ length: 30 }, (_, i) => item(`${url}/${i}`));
+      return Array.from({ length: 130 }, (_, i) => item(`${url}/${i}`));
     },
   });
   return { sources, fetched, clock };
@@ -204,9 +204,9 @@ test('feeds the default page already fetches are read from its cache, not fetche
   assert.equal(JSON.parse((await sources.get(['a.top'])).body).sources['a.top'].items[0].link, 'https://a/newer');
 });
 
- test('mobile requests retain deeper feeds without changing browser responses', async () => {
+test('mobile and browser requests respect their own feed limits', async () => {
   const { sources, fetched } = setup();
-  assert.equal(JSON.parse((await sources.get(['a.top'], 100)).body).sources['a.top'].items.length, 30);
+  assert.equal(JSON.parse((await sources.get(['a.top'], 100)).body).sources['a.top'].items.length, 100);
   assert.equal((await read(sources, ['a.top']))['a.top'].items.length, SOURCE_ITEMS);
   assert.equal(fetched.length, 1);
  });

@@ -10,7 +10,7 @@ npm test
 ```
 
 - Feeds, cards and tabs are defined in `config/feeds.json`. Each card shows `limit` items,
-  or `defaultLimit` (20) if it doesn't set one. A card with several `sources`
+  or `defaultLimit` (100) if it doesn't set one. A card with several `sources`
   merges them newest first, taking at most `maxPerSource` items from each.
 - The server fetches every feed itself every `refreshMinutes` and keeps the results in
   memory. If a source fails, its last good items stay on the page and the card names the
@@ -76,7 +76,7 @@ npm test
 - The sliders button in the masthead opens Settings, a full-window page at `/settings`
   (`public/settings-screen.js`; the address can be bookmarked or shared, and Back closes it): show or hide cards (including any card
   in `config.widgets` that isn't on the tab), change their order (arrows, or drag a row by its
-  ⠿ handle, which works with touch too) and number of stories (up to 20), add your own RSS or
+  ⠿ handle, which works with touch too) and number of stories (up to 100), add your own RSS or
   Atom feeds (up to 20), choose whether cards are fitted to the screen, and export or import
   the settings as `tab1.net-settings.json`. On the page itself you can drag any card (press
   and move with a mouse; press and hold, then move, on a touch screen; Escape cancels): it

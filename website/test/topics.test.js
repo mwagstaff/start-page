@@ -26,7 +26,7 @@ test('one card per topic: news topics mix the chosen outlets, others keep their 
   const cards = profileCards(profile(), catalogue);
   assert.deepEqual(cards.map((card) => card.id), ['topic-politics', 'topic-football', 'ai']);
   assert.deepEqual(cards[0].sources, [{ id: 'bbc.politics', name: 'BBC News' }, { id: 'guardian.politics', name: 'The Guardian' }]);
-  assert.equal(cards[0].maxPerSource, 10);
+  assert.equal(cards[0].maxPerSource, 50);
   assert.deepEqual(cards[2], { id: 'ai' }); // borrowed from feeds.json
 });
 

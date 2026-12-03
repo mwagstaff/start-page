@@ -26,6 +26,7 @@ async function updateButtons(fullCheck) {
       batch.forEach((button, index) => {
         if (!button.isConnected) return;
         const state = states[index];
+        if (button.dataset.state === state) return;
         button.dataset.state = state;
         button.disabled = state !== 'ready';
         button.title = state === 'pending' ? 'Preparing summary automatically'

@@ -1,7 +1,7 @@
 // Picks the stories each card shows. Shared by the server (the default page) and the
 // browser (layouts people have customised), so both make the same choices.
 
-export const DEFAULT_LIMIT = 20;
+export const DEFAULT_LIMIT = 100;
 
 // Tracking parameters that make the same story look like two different links.
 export function canonicalStoryURL(link) {

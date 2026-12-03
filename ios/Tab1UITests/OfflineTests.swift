@@ -138,7 +138,7 @@ final class OfflineTests: XCTestCase {
     XCTAssertTrue(progress.waitForNonExistence(timeout: 10))
     XCTAssertTrue(app.staticTexts["cards-updated"].label.contains("0 downloaded"))
     XCTAssertFalse(app.staticTexts["cards-updated"].label.contains("pending"))
-    app.tabBars.buttons["All stories"].tap()
+    app.tabBars.buttons["Stories"].tap()
     app.buttons["Download details"].tap()
     let queued = app.descendants(matching: .any)["queued-retries"].firstMatch
     XCTAssertTrue(queued.waitForExistence(timeout: 10))
@@ -149,7 +149,7 @@ final class OfflineTests: XCTestCase {
       predicate: NSPredicate(format: "label == %@ AND value == %@", "Downloads complete", "3 of 3 downloaded"),
       object: progress)
     XCTAssertEqual(XCTWaiter.wait(for: [complete], timeout: 120), .completed)
-    app.tabBars.buttons["Latest"].tap()
+    app.tabBars.buttons["Stories"].tap()
     XCTAssertFalse(progress.exists)
     XCTAssertTrue(app.staticTexts["cards-updated"].label.contains("1 downloaded · last just now"))
   }
@@ -163,7 +163,7 @@ final class OfflineTests: XCTestCase {
     XCTAssertEqual(XCTWaiter.wait(for: [saved], timeout: 10), .completed)
     XCTAssertFalse(status.label.contains("pending"))
     XCTAssertFalse(app.descendants(matching: .any)["download-progress"].firstMatch.exists)
-    app.tabBars.buttons["All stories"].tap()
+    app.tabBars.buttons["Stories"].tap()
     app.buttons["Download details"].tap()
     XCTAssertEqual(app.staticTexts["pending-images"].label, "1 image pending")
   }
@@ -194,7 +194,7 @@ final class OfflineTests: XCTestCase {
     let app = launchReader()
     app.buttons["retry-download"].tap()
     XCTAssertTrue(app.buttons["Retry download"].waitForExistence(timeout: 20))
-    app.tabBars.buttons["All stories"].tap()
+    app.tabBars.buttons["Stories"].tap()
     app.buttons["Download details"].tap()
     app.buttons["Download failures"].tap()
     let retry = app.buttons["retry-failed-downloads"]
@@ -203,7 +203,8 @@ final class OfflineTests: XCTestCase {
     let finished = XCTNSPredicateExpectation(
       predicate: NSPredicate(format: "exists == false OR enabled == false"), object: retry)
     XCTAssertEqual(XCTWaiter.wait(for: [finished], timeout: 30), .completed)
-    app.tabBars.buttons["Latest"].tap()
+    app.tabBars.buttons["Stories"].tap()
+    app.staticTexts["A story ready for the journey"].firstMatch.tap()
     XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 30))
   }
   func testOfflineImagesUnicodeAndOriginalLink() throws {
@@ -282,10 +283,10 @@ final class OfflineTests: XCTestCase {
     let end = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85))
     start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.2)
     XCTAssertTrue(app.staticTexts["Updating stories…"].waitForExistence(timeout: 4))
-    app.tabBars.buttons["All stories"].tap()
+    app.tabBars.buttons["Stories"].tap()
     app.buttons["Download details"].tap()
     XCTAssertTrue(updated.waitForExistence(timeout: 15))
-    app.tabBars.buttons["Latest"].tap()
+    app.tabBars.buttons["Stories"].tap()
     XCTAssertTrue(updated.exists)
     XCTAssertFalse(app.staticTexts["cancelled"].exists)
   }
@@ -335,7 +336,7 @@ final class OfflineTests: XCTestCase {
     XCTAssertTrue((wasSaved ? save : app.buttons["Unsave"]).exists)
     app.tabBars.buttons["Settings"].tap()
     XCTAssertTrue(app.navigationBars["Settings"].exists)
-    app.tabBars.buttons["Latest"].tap()
+    app.tabBars.buttons["Stories"].tap()
     XCTAssertTrue(body.exists, "The cached reader should retain its place across tab changes")
     let stillHeld = try await connections()
     XCTAssertFalse(held.isDisjoint(with: stillHeld), "Interactions must finish before the stalled request returns")
@@ -421,7 +422,7 @@ final class OfflineTests: XCTestCase {
     toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
     XCTAssertEqual(toggle.value as? String, "1")
     app.navigationBars.buttons.firstMatch.tap()
-    app.tabBars.buttons["Latest"].tap()
+    app.tabBars.buttons["Stories"].tap()
     XCTAssertTrue(app.staticTexts["App-only science story"].waitForExistence(timeout: 15))
     app.terminate()
     app.launchArguments = ["--ui-testing", "-showReadStories", "YES", "-server", "http://localhost:3068", "-automatic", "NO"]
@@ -431,47 +432,67 @@ final class OfflineTests: XCTestCase {
     XCTAssertTrue(toggle.waitForExistence(timeout: 10))
     XCTAssertEqual(toggle.value as? String, "1")
   }
-  func testMoreStoriesOpensTopicOverflowNewestFirst() throws {
+  func testMoreStoriesExpandsInPlaceWithCustomBatchSize() throws {
     let app = XCUIApplication()
     app.launchArguments = ["--ui-testing", "--reset-ui-library", "-showReadStories", "YES",
-                           "-server", "http://localhost:3068/dated-stories", "-automatic", "YES"]
+                           "-moreStoriesCount", "1", "-server", "http://localhost:3068/dated-stories", "-automatic", "NO"]
     app.launch()
     let more = app.buttons["more-fixture"]
+    let first = app.staticTexts["A story ready for the journey"]
+    let eighth = app.staticTexts["Journey story 8"]
+    let ninth = app.staticTexts["Journey story 9"]
+    let oldest = app.staticTexts["Earlier report"]
     XCTAssertTrue(more.waitForExistence(timeout: 45))
-    let latest = app.staticTexts["A story ready for the journey"]
-    XCTAssertTrue(latest.exists)
-    XCTAssertFalse(app.staticTexts["Journey story 9"].exists)
-    more.tap()
-    XCTAssertTrue(app.tabBars.buttons["All stories"].isSelected)
-    XCTAssertTrue(app.staticTexts["Journey story 9"].exists)
-    XCTAssertFalse(latest.exists)
-    XCTAssertTrue(app.staticTexts["Your stories"].exists)
-    XCTAssertLessThan(app.staticTexts["Journey story 8"].frame.minY, app.staticTexts["Journey story 9"].frame.minY)
-    XCTAssertLessThan(app.staticTexts["Journey story 9"].frame.minY, app.staticTexts["Earlier report"].frame.minY)
-    XCTAssertFalse(app.staticTexts["Storage"].exists)
-    XCTAssertTrue(app.staticTexts["Hacker News"].exists)
-    XCTAssertTrue(app.buttons["1 comment"].exists)
-    XCTAssertTrue(app.buttons["Summary"].firstMatch.exists)
-    let screenshot = XCTAttachment(screenshot: app.screenshot())
-    screenshot.name = "All stories grouped by topic"
-    screenshot.lifetime = .keepAlways
-    add(screenshot)
+    XCTAssertFalse(eighth.exists)
+    for next in [eighth, ninth, oldest] {
+      XCTAssertFalse(next.exists)
+      for _ in 0..<5 where !more.isHittable { app.swipeUp() }
+      more.tap()
+      XCTAssertTrue(next.waitForExistence(timeout: 5))
+      XCTAssertTrue(first.exists)
+      XCTAssertTrue(app.tabBars.buttons["Stories"].isSelected)
+    }
+    XCTAssertFalse(more.exists)
     try app.performAccessibilityAudit(for: [.textClipped, .sufficientElementDescription])
-    // The last source can scroll out of the viewport when text grows.
-    // Measure its actual rendered size after bringing it back into view.
-    let source = app.staticTexts["example.org"]
-    let originalHeight = source.frame.height
-    XCTAssertGreaterThan(originalHeight, 0)
     app.terminate()
     app.launchArguments = ["--ui-testing", "-showReadStories", "YES", "-server", "http://localhost:9",
                            "-automatic", "NO", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
     app.launch()
-    app.tabBars.buttons["All stories"].tap()
-    XCTAssertTrue(app.staticTexts["Your stories"].waitForExistence(timeout: 5))
-    for _ in 0..<5 where !source.isHittable { app.swipeUp() }
-    XCTAssertTrue(source.isHittable)
-    XCTAssertGreaterThan(source.frame.height, originalHeight * 1.3)
+    XCTAssertTrue(first.waitForExistence(timeout: 8))
+    for _ in 0..<12 where !more.isHittable { app.swipeUp() }
+    more.tap()
+    XCTAssertTrue(oldest.waitForExistence(timeout: 5))
+    for _ in 0..<8 where !oldest.isHittable { app.swipeUp() }
+    XCTAssertTrue(oldest.isHittable)
+    for _ in 0..<12 where !first.isHittable { app.swipeDown(velocity: .fast) }
+    XCTAssertTrue(first.isHittable)
     try app.performAccessibilityAudit(for: [.textClipped, .sufficientElementDescription])
+  }
+
+  func testDefaultExpansionAndReadingSetting() throws {
+    let app = XCUIApplication()
+    let server = "http://localhost:3068/reading-test/" + UUID().uuidString
+    app.launchArguments = ["--ui-testing", "--reset-ui-library", "-server", server, "-automatic", "NO",
+                           "-showReadStories", "YES", "-readWhenPassed", "NO", "-AppleInterfaceStyle", "Dark"]
+    app.launch()
+    let more = app.buttons["more-fixture"]
+    XCTAssertTrue(more.waitForExistence(timeout: 30))
+    more.tap()
+    XCTAssertTrue(app.staticTexts["Journey story 20"].exists)
+    XCTAssertFalse(app.staticTexts["Journey story 21"].exists)
+    app.tabBars.buttons["Settings"].tap()
+    let stepper = app.steppers.firstMatch
+    for _ in 0..<8 where !stepper.isHittable { app.swipeUp() }
+    XCTAssertTrue(stepper.label.contains("20"))
+    stepper.buttons["Increment"].tap()
+    XCTAssertTrue(stepper.label.contains("21"))
+    app.tabBars.buttons["Stories"].tap()
+    for _ in 0..<15 where !more.isHittable { app.swipeUp() }
+    more.tap()
+    XCTAssertTrue(app.staticTexts["Journey story 41"].exists)
+    XCTAssertFalse(app.staticTexts["Journey story 42"].exists)
+    app.tabBars.buttons["Settings"].tap()
+    stepper.buttons["Decrement"].tap()
   }
 
   func testHackerNewsBackfillsReadSlotsAndOpensItsOwnOverflow() {
@@ -486,8 +507,9 @@ final class OfflineTests: XCTestCase {
     for number in 5...12 { XCTAssertTrue(app.staticTexts["HN headline " + String(number)].exists) }
     more.tap()
     let next = app.staticTexts["HN headline 13"]
+    for _ in 0..<4 where !next.isHittable { app.swipeUp() }
     XCTAssertTrue(next.isHittable)
-    XCTAssertFalse(app.staticTexts["HN headline 12"].exists)
+    XCTAssertTrue(app.staticTexts["HN headline 12"].exists)
     XCTAssertFalse(app.staticTexts["Older technology report"].isHittable)
     next.tap()
     app.navigationBars.buttons.firstMatch.tap()
@@ -509,7 +531,7 @@ final class OfflineTests: XCTestCase {
     app.launch()
     let title = archive ? "Journey story 2" : "Journey story 1"
     XCTAssertTrue(app.staticTexts["Journey story 1"].waitForExistence(timeout: 30))
-    if archive { app.tabBars.buttons["All stories"].tap() }
+    if archive { app.buttons["more-fixture"].tap() }
     let row = app.buttons.containing(.staticText, identifier: title).firstMatch
     let actions = app.buttons[archive ? "102 comments" : "101 comments"]
     XCTAssertTrue(actions.waitForExistence(timeout: 5))
@@ -573,14 +595,15 @@ final class OfflineTests: XCTestCase {
     app.buttons["Summary"].firstMatch.tap()
     XCTAssertTrue(app.segmentedControls.buttons["Summary"].isSelected)
     app.navigationBars.buttons.element(boundBy: 0).tap()
-    let more = app.buttons["Read more in All stories"]
+    let more = app.buttons["more-fixture"]
     XCTAssertTrue(more.waitForExistence(timeout: 5))
     XCTAssertTrue(comments.exists)
     XCTAssertEqual(app.buttons.containing(.staticText, identifier: "A story ready for the journey").firstMatch.value as? String, "Read")
     more.tap()
-    XCTAssertTrue(app.tabBars.buttons["All stories"].isSelected)
+    XCTAssertTrue(app.tabBars.buttons["Stories"].isSelected)
     XCTAssertTrue(app.staticTexts["Journey story 1"].waitForExistence(timeout: 5))
-    app.tabBars.buttons["Latest"].tap()
+    app.tabBars.buttons["Saved"].tap()
+    app.tabBars.buttons["Stories"].tap()
     XCTAssertFalse(comments.exists)
     XCTAssertTrue(app.staticTexts["Journey story 1"].exists)
     app.buttons["Filter stories"].tap()
@@ -662,7 +685,7 @@ final class OfflineTests: XCTestCase {
       if toggle.value as? String != (enabled ? "1" : "0") {
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
       }
-      app.tabBars.buttons["Latest"].tap()
+      app.tabBars.buttons["Stories"].tap()
     }
 
     changeOpeningSetting(to: false)
@@ -672,7 +695,7 @@ final class OfflineTests: XCTestCase {
     changeOpeningSetting(to: true)
     article.tap()
     app.navigationBars.buttons.element(boundBy: 0).tap()
-    XCTAssertTrue(app.buttons["Read more in All stories"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["more-fixture"].waitForExistence(timeout: 5))
     app.terminate()
     app.launchArguments = ["--ui-testing", "-server", "http://localhost:9", "-automatic", "NO"]
     app.launch()
@@ -733,7 +756,7 @@ final class OfflineTests: XCTestCase {
     field.typeText("Section 4 story 2")
     XCTAssertTrue(app.staticTexts["Section 4 story 2"].exists)
     app.buttons["Cancel"].tap()
-    app.tabBars.buttons["All stories"].tap()
+    app.tabBars.buttons["Stories"].tap()
     app.buttons["Download details"].tap()
     let finished = XCTNSPredicateExpectation(
       predicate: NSPredicate(format: "label == %@", "Downloads complete"), object: progress)
@@ -748,12 +771,12 @@ final class OfflineTests: XCTestCase {
     app.launch()
     let headline = app.staticTexts["A story ready for the journey"]
     XCTAssertTrue(headline.waitForExistence(timeout: 45))
-    app.tabBars.buttons["All stories"].tap()
+    app.tabBars.buttons["Stories"].tap()
     app.buttons["Download details"].tap()
     let progress = app.descendants(matching: .any)["download-progress"].firstMatch
     let complete = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Downloads complete"), object: progress)
     XCTAssertEqual(XCTWaiter.wait(for: [complete], timeout: 60), .completed)
-    app.tabBars.buttons["Latest"].tap()
+    app.tabBars.buttons["Stories"].tap()
     headline.firstMatch.tap()
     XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 15))
     XCTAssertTrue(
@@ -786,7 +809,7 @@ final class OfflineTests: XCTestCase {
     app.launchEnvironment["TAB1_TEST_DIAGNOSTICS_SUITE"] = "tab1.test." + UUID().uuidString
     let args = ["--ui-testing", "-server", server, "-automatic", "YES", "-showReadStories", "YES"]
     func openLog() {
-      let archive = app.tabBars.buttons["All stories"]
+      let archive = app.tabBars.buttons["Stories"]
       archive.tap()
       let details = app.buttons["Download details"]
       if !details.waitForExistence(timeout: 2) { archive.tap() }
@@ -855,7 +878,7 @@ final class OfflineTests: XCTestCase {
     try await Task.sleep(for: .seconds(2))
     app.activate()
     XCTAssertTrue(app.staticTexts["Afternoon edition"].firstMatch.waitForExistence(timeout: 10))
-    let archive = app.tabBars.buttons["All stories"]
+    let archive = app.tabBars.buttons["Stories"]
     archive.tap()
     let details = app.buttons["Download details"]
     if !details.waitForExistence(timeout: 2) { archive.tap() }
@@ -955,7 +978,7 @@ final class OfflineTests: XCTestCase {
     headline.tap()
     XCTAssertTrue(body.waitForExistence(timeout: 10))
     if failFirstArticle {
-      app.tabBars.buttons["All stories"].tap()
+      app.tabBars.buttons["Stories"].tap()
       app.buttons["Download details"].tap()
       let log = app.buttons["Background download log"]
       if !log.isHittable { app.swipeUp() }

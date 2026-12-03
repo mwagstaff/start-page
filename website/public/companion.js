@@ -38,7 +38,7 @@ button.onclick = async () => {
   dialog.addEventListener("close", () => dialog.remove(), { once: true });
   const title = document.createElement("h2");
   title.id = "companion-title";
-  title.textContent = "Connect tab1 for iPhone";
+  title.textContent = "Connect Tab1 for iPhone";
   dialog.append(title);
   const status = document.createElement("p");
   status.textContent = "Preparing your connection…";
@@ -67,13 +67,13 @@ button.onclick = async () => {
     const pair = await request("pair", {});
     const img = document.createElement("img");
     img.src = pair.qr;
-    img.alt = "QR code to connect this browser to tab1";
+    img.alt = "QR code to connect this browser to Tab1";
     const expiry = document.createElement("p");
     expiry.className = "customise-status";
     expiry.textContent = "This code expires in five minutes.";
     status.after(img, expiry);
     status.textContent =
-      "Scan this code with your iPhone’s Camera and tap the link. If tab1 is installed, it will open and connect automatically.";
+      "Scan this code with your iPhone’s Camera and tap the link. If Tab1 is installed, it will open and connect automatically.";
     if (connection.accountTag) return;
     const unlink = document.createElement("button");
     unlink.textContent = "Disconnect this browser";
@@ -220,14 +220,17 @@ function refreshReadingControls() {
     if (!save) {
       save = document.createElement('button');
       save.type = 'button'; save.className = 'summary-link favourite-story';
+      save.setAttribute('aria-label', 'Save ' + headline.textContent);
       meta.append(' · ',save);
       save.onclick = () => changeReading(headline.href, { saved:!readingState()[headline.href]?.saved,
         story:{link:headline.href,title:headline.textContent} });
     }
     const value = state[headline.href];
-    save.textContent = value?.saved ? 'Saved' : 'Save';
-    save.setAttribute('aria-pressed', String(!!value?.saved));
-    save.setAttribute('aria-label','Save ' + headline.textContent);
+    const saved = Boolean(value?.saved);
+    if (save.getAttribute('aria-pressed') !== String(saved)) {
+      save.textContent = saved ? 'Saved' : 'Save';
+      save.setAttribute('aria-pressed', String(saved));
+    }
     headline.classList.toggle('story-read', !!value?.read);
   }
 }

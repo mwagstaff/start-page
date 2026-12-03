@@ -46,8 +46,9 @@ final class WatchTests: XCTestCase {
     app.launch()
     XCTAssertTrue(row(app, 1).waitForExistence(timeout: 5))
     XCTAssertFalse(row(app, 0).exists)
-    app.buttons["All stories"].tap()
-    app.buttons["News"].tap()
+    let more = app.buttons["More stories"]
+    for _ in 0..<8 where !more.isHittable { app.swipeUp() }
+    more.tap()
     XCTAssertTrue(row(app, 7).exists)
   }
   func testManualAndScrollRead() throws {

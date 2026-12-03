@@ -62,7 +62,7 @@ import UIKit
     let store = LibraryStore.shared
     let callbackBatch = (payload["batch"] as? String).flatMap(UUID.init(uuidString:))?.uuidString.lowercased() ?? "unknown"
     let diagnostics = DownloadDiagnostics.shared
-    diagnostics.event("Remote notification callback batch=\(callbackBatch), automatic=\(store.automatic), tab1 server=\(store.server == "https://tab1.net"), switching library=\(store.switchingLibrary)", retaining: .push)
+    diagnostics.event("Remote notification callback batch=\(callbackBatch), automatic=\(store.automatic), Tab1 server=\(store.server == "https://tab1.net"), switching library=\(store.switchingLibrary)", retaining: .push)
     guard store.automatic, store.server == "https://tab1.net", !store.switchingLibrary else {
       completion(.noData)
       return

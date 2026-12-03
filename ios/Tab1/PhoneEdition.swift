@@ -78,7 +78,7 @@ struct PhoneEdition {
         return a == b ? $0 < $1 : a > b
       }
     }
-    edition = WatchEdition(scope: scope, updated: library.updated, showRead: showRead,
+    edition = WatchEdition(moreStoriesCount: UserDefaults.standard.object(forKey: "moreStoriesCount") as? Int ?? 20, scope: scope, updated: library.updated, showRead: showRead,
       readWhenPassed: scroll, groups: groups, stories: stories,
       read: library.reading.compactMap { $0.value.read ? $0.key : nil }.sorted())
     media = sources

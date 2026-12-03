@@ -10,7 +10,7 @@ import ImageIO
 }
 
 private enum WatchRoute: Hashable {
-  case groups, group(String), detail(String), article(String)
+  case detail(String), article(String)
 }
 
 private struct WatchHome: View {
@@ -18,105 +18,79 @@ private struct WatchHome: View {
   @Environment(\.scenePhase) private var phase
   @State private var path: [WatchRoute] = []
   @State private var hidden = Set<String>()
-  @State private var overflowHidden = Set<String>()
+  @State private var expanded: [String: Int] = [:]
   @State private var tracking = WatchScroll()
   private func visit() {
-    overflowHidden = library.edition?.showRead == true ? [] : library.read
-    if path.isEmpty { hidden = overflowHidden }
+    hidden = library.edition?.showRead == true ? [] : library.read
   }
   var body: some View {
     NavigationStack(path: $path) {
-      feed(groupID: nil)
+      feed
         .navigationDestination(for: WatchRoute.self) { route in
           switch route {
-          case .groups:
-            List {
-              if let edition = library.edition {
-                let sections = edition.sections(excluding: hidden).filter { !$0.more.allSatisfy(overflowHidden.contains) }
-                if sections.isEmpty { Text("You’re caught up") }
-                ForEach(sections, id: \.group.id) { section in
-                  NavigationLink(section.group.title, value: WatchRoute.group(section.group.id))
-                }
-              }
-            }.navigationTitle("All stories")
-          case .group(let id): feed(groupID: id)
           case .detail(let id): WatchDetail(id: id, full: false)
           case .article(let id): WatchDetail(id: id, full: true)
           }
         }
     }
     .onChange(of: library.edition?.scope, initial: true) { old, new in
-      if old != new { path = [] }
+      if old != new { path = []; expanded = [:] }
       visit()
     }
     .onChange(of: library.edition?.showRead) { visit() }
-    .onChange(of: path) { old, new in
-      tracking.reset()
-      let wasArchive = old.first == .groups || isGroup(old.first)
-      let nowArchive = new.first == .groups || isGroup(new.first)
-      if wasArchive != nowArchive { visit() }
-    }
+    .onChange(of: path) { tracking.reset() }
     .onChange(of: phase) { _, phase in
       tracking.reset()
       if phase == .background { visit() }
       if phase == .active { library.refresh() }
     }
   }
-  private func isGroup(_ route: WatchRoute?) -> Bool {
-    if case .group = route { return true }; return false
-  }
-  private func feed(groupID: String?) -> some View {
+  private var feed: some View {
     let edition = library.edition
-    let sections = edition?.sections(excluding: hidden) ?? []
-    let title = groupID.flatMap { id in sections.first { $0.group.id == id }?.group.title } ?? "Latest"
-    let order = sections.flatMap { section -> [String] in
-      if let groupID {
-        return section.group.id == groupID ? section.more.filter { !overflowHidden.contains($0) } : []
-      }
-      return section.latest
+    let sections = (edition?.sections(excluding: hidden) ?? []).map { section in
+      let count = expanded[section.group.id, default: 0]
+      return (group: section.group, ids: section.latest + section.more.prefix(count), more: section.more.count > count)
     }
+    let order = sections.flatMap { $0.ids }
     return List {
       if let edition {
-        if groupID == nil { NavigationLink("All stories", value: WatchRoute.groups) }
         ForEach(sections, id: \.group.id) { section in
-          if groupID == nil || groupID == section.group.id {
-            let ids = groupID == nil ? section.latest : section.more.filter { !overflowHidden.contains($0) }
-            let more = groupID == nil && !section.more.allSatisfy(overflowHidden.contains)
-            if !ids.isEmpty || more {
-              Section {
-                ForEach(ids, id: \.self) { id in
-                  if let story = edition.stories[id] {
-                    WatchRow(story: story, read: library.read.contains(id))
-                      .padding(.vertical, 5)
-                      .listRowInsets(EdgeInsets(top: 0, leading: 7, bottom: 0, trailing: 7))
-                      .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("watch-feed-" + title)) } action: { frame in
-                        guard edition.readWhenPassed, phase == .active,
-                              groupID.map({ path.last == .group($0) }) ?? path.isEmpty else { return }
-                        let ids = tracking.update(id, frame: frame, order: order)
-                        if !ids.isEmpty { library.mark(ids.compactMap { edition.stories[$0] }) }
-                      }
-                  }
+          if !section.ids.isEmpty || section.more {
+            Section {
+              ForEach(section.ids, id: \.self) { id in
+                if let story = edition.stories[id] {
+                  WatchRow(story: story, read: library.read.contains(id))
+                    .padding(.vertical, 5)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 7, bottom: 0, trailing: 7))
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("watch-feed")) } action: { frame in
+                      guard edition.readWhenPassed, phase == .active,
+                            path.isEmpty else { return }
+                      let ids = tracking.update(id, frame: frame, order: order)
+                      if !ids.isEmpty { library.mark(ids.compactMap { edition.stories[$0] }) }
+                    }
                 }
-                if more { NavigationLink("More stories", value: WatchRoute.group(section.group.id)) }
-              } header: {
-                if groupID == nil { Text(section.group.title) }
               }
+              if section.more {
+                Button("More stories") { expanded[section.group.id, default: 0] += max(1, min(100, edition.moreStoriesCount ?? 20)) }
+              }
+            } header: {
+              Text(section.group.title)
             }
           }
         }
-        if sections.allSatisfy({ groupID == nil ? $0.latest.isEmpty : $0.group.id != groupID || $0.more.allSatisfy(overflowHidden.contains) }) {
+        if sections.allSatisfy({ $0.ids.isEmpty && !$0.more }) {
           Text("You’re caught up")
         }
         Text("Synced \(library.received, style: .relative) ago").font(.footnote).foregroundStyle(.secondary)
       } else {
-        Text("Open tab1 on your iPhone to sync your stories.")
+        Text("Open Tab1 on your iPhone to sync your stories.")
       }
       if let error = library.error { Text(error).font(.footnote) }
       Button("Refresh", systemImage: "arrow.clockwise") { visit(); library.refresh() }
     }
-    .coordinateSpace(name: "watch-feed-" + title)
+    .coordinateSpace(name: "watch-feed")
     .onChange(of: library.received) { tracking.reset() }
-    .navigationTitle(title)
+    .navigationTitle("Stories")
   }
 }
 

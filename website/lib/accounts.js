@@ -338,7 +338,7 @@ export function accounts(
       }
       const existing = await profiles.findOne({ [provider]: subject });
       if (owner && existing && existing._id !== owner._id)
-        throw problem(409, "This sign-in belongs to a different tab1 account.");
+        throw problem(409, "This sign-in belongs to a different Tab1 account.");
       if (owner && !existing && !fresh(device.authenticated))
         throw problem(
           403,

@@ -79,7 +79,7 @@
     },
     "ai": {
       "title": "AI",
-      "maxPerSource": 7,
+      "maxPerSource": 34,
       "sources": [
         {
           "name": "Simon Willison",
@@ -99,7 +99,7 @@
     },
     "tech": {
       "title": "Tech",
-      "maxPerSource": 4,
+      "maxPerSource": 20,
       "sources": [
         {
           "name": "Ars Technica",
@@ -127,7 +127,7 @@
     },
     "science": {
       "title": "Science",
-      "maxPerSource": 5,
+      "maxPerSource": 25,
       "sources": [
         {
           "name": "BBC Science",
@@ -151,7 +151,7 @@
     },
     "space": {
       "title": "Space",
-      "maxPerSource": 4,
+      "maxPerSource": 20,
       "sources": [
         {
           "name": "Space.com",

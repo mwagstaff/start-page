@@ -48,7 +48,7 @@ export function createSources(list, { refreshMinutes = 10, keepHours = 24, maxRe
     source.loading ??= (async () => {
       source.triedAt = now();
       try {
-        source.items = (await fetch(source.url)).slice(0, 100);
+        source.items = (await fetch(source.url)).slice(0, SOURCE_ITEMS);
         source.fetchedAt = new Date(now()).toISOString();
         source.error = null;
       } catch (error) {
@@ -95,7 +95,7 @@ export function createSources(list, { refreshMinutes = 10, keepHours = 24, maxRe
   // The feeds for some ids, as { body, etag }. Sources never fetched, or not refreshed
   // since nobody's asked for them, are fetched first; the rest come from memory.
   async function get(ids, itemLimit = SOURCE_ITEMS) {
-    itemLimit = Math.min(100, Math.max(1, itemLimit));
+    itemLimit = Math.min(SOURCE_ITEMS, Math.max(1, itemLimit));
     const wanted = canonical(ids).map((id) => sources.get(id));
     for (const source of wanted) source.askedAt = now();
     await Promise.all(wanted.map((source) => {

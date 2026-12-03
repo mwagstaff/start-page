@@ -139,7 +139,7 @@ final class ArticleHandoff: @unchecked Sendable {
   func report() async -> String {
     let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
     let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-    let header = "tab1 \(version) (\(build)) · iOS \(UIDevice.current.systemVersion)"
+    let header = "Tab1 \(version) (\(build)) · iOS \(UIDevice.current.systemVersion)"
     return await withCheckedContinuation { done in
       queue.async { [recorder] in done.resume(returning: recorder.report(header: header)) }
     }

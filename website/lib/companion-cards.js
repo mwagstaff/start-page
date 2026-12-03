@@ -1,5 +1,5 @@
 import { profileCards } from '../public/topics.js';
-import { buildCards } from '../public/stories.js';
+import { buildCards, DEFAULT_LIMIT } from '../public/stories.js';
 
 // Mobile download selection is independent of synced website display preferences.
 export function companionCards(widgets, layout) {
@@ -8,9 +8,9 @@ export function companionCards(widgets, layout) {
   // Allocate the website's first-page stories (including its source caps and
   // cross-card deduplication) before filling the remaining offline capacity.
   const ordered = enabled.map(card => ({
-    id: card.id, limit: Math.min(limit, card.limit ?? widgets[card.id].limit ?? 20),
+    id: card.id, limit: Math.min(limit, card.limit ?? widgets[card.id].limit ?? DEFAULT_LIMIT),
   }));
-  return buildCards(widgets, ordered, 20, limit);
+  return buildCards(widgets, ordered, DEFAULT_LIMIT, limit);
 }
 
 // App additions are request-only; never merge them into the paired profile.

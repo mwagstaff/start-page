@@ -44,7 +44,7 @@ struct PreferencesView: View {
             Text(card.title)
             Stepper(
               "\(limit(card.id)) stories",
-              value: Binding(get: { limit(card.id) }, set: { setLimit(card.id, $0) }), in: 1...15)
+              value: Binding(get: { limit(card.id) }, set: { setLimit(card.id, $0) }), in: 1...100)
           }
         }.onMove { from, to in
           history.append(store.library.settings)

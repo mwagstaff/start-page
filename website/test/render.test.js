@@ -67,12 +67,23 @@ test('the page carries its version, Customise button, the setup bar\'s place, an
   assert.match(html, /settings\.welcome === true\)\) root\.classList\.add\('setup-pending'\)/);
 });
 
-test('mobile cards show ten stories by default and honour a higher per-card limit', () => {
-  const items = Array.from({ length: 16 }, (_, i) => ({ title: String(i), link: `https://example.com/${i}` }));
+test('mobile cards show 100 stories by default and honour a lower per-card limit', () => {
+  const items = Array.from({ length: 116 }, (_, i) => ({ title: String(i), link: `https://example.com/${i}` }));
   const widget = { id: 'news', title: 'News', failedSources: [], items };
-  for (const [limit, expected] of [[undefined, 10], [14, 14]]) {
+  for (const [limit, expected] of [[undefined, 100], [14, 14]]) {
     const html = renderWidget(widget, now, limit);
     assert.equal((html.match(/<li class="item/g) ?? []).length, items.length);
     assert.equal((html.match(/mobile-overflow/g) ?? []).length, items.length - expected);
+  }
+});
+
+test('only confirmed pending summaries show a spinner when cards are drawn', () => {
+  const item = { title: 'Football story', link: 'https://example.com/match' };
+  const card = { id: 'football', title: 'Football', failedSources: [] };
+  for (const state of [undefined, 'pending', 'ready', 'unavailable']) {
+    const html = renderWidget({ ...card, items: [{ ...item, summaryState: state }] }, now);
+    const button = html.match(/<button type="button" class="summary-link"[^>]*>/)[0];
+    assert.ok(button.includes(`data-state="${state ?? 'checking'}"`));
+    assert.equal(button.includes('disabled'), state !== 'ready');
   }
 });

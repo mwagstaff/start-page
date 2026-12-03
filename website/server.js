@@ -5,6 +5,7 @@ import { accounts } from './lib/accounts.js';
 import { mongoProfiles } from './lib/profile-store.js';
 import { todaysFixtures } from './lib/football.js';
 import { createSummaries, summaryState } from './lib/summaries.js';
+import { createHackerNewsReader } from './lib/hacker-news.js';
 import { createFeedReader } from './lib/feeds.js';
 import { apnsSender, storyPushService } from './lib/story-push.js';
 import { createCompanion } from './lib/companion.js';
@@ -46,8 +47,11 @@ setInterval(() => {
   console.info('Summary pacing totals:', JSON.stringify(summaries.counts));
   feedCounts.checked = feedCounts.unchanged = 0;
 }, 60000).unref();
+const deeperHackerNews = createHackerNewsReader();
+const hackerNewsFeed = config.widgets['hacker-news'].sources[0].url;
 async function discoverFeed(url) {
-  const items = await fetchFeed(url);
+  const feed = await fetchFeed(url);
+  const items = url === hackerNewsFeed ? await deeperHackerNews(feed) : feed;
   summaries.discover(items);
   return items;
 }
