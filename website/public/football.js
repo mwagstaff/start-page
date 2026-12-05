@@ -21,7 +21,10 @@ function matchLink(match) {
   const clock = document.createElement('small');
   const rating = document.createElement('span');
   rating.className = 'fixture-stars';
-  link.append(crest(match.home), match.home.short, score, match.away.short, crest(match.away), clock, rating);
+  const border = document.createElement('span');
+  border.className = 'fixture-border';
+  border.setAttribute('aria-hidden', 'true');
+  link.append(crest(match.home), match.home.short, score, match.away.short, crest(match.away), clock, rating, border);
   return link;
 }
 

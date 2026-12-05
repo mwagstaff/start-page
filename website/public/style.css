@@ -2820,6 +2820,38 @@ body:has(dialog[open]) > .keyboard-footer { display: none; }
 .fixture-strip strong img { width: auto; height: 16px; max-width: 48px; }
 .fixture-strip strong { display: inline-flex; align-items: center; padding-inline: 2px; }
 .fixture-strip small { color: var(--muted); font-weight: 600; }
+.fixture-strip .fixture-border { display: none; }
+.fixture-strip .is-live {
+  position: relative;
+  box-shadow: inset 0 0 0 2px #ff2546;
+}
+/* Clip the moving light to the rim. Following the rounded path keeps its
+   speed even on long pills and leaves the score and keyboard focus clear. */
+@media (prefers-reduced-motion: no-preference) {
+  @supports (offset-path: inset(1px round 5px)) and (mask-composite: exclude) {
+    .fixture-strip .is-live:not(:focus-visible) .fixture-border {
+      display: block;
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      padding: 2px;
+      pointer-events: none;
+      mask: linear-gradient(white 0 0) content-box, linear-gradient(white 0 0);
+      mask-composite: exclude;
+    }
+    .fixture-border::before {
+      content: '';
+      position: absolute;
+      width: 48px;
+      height: 48px;
+      background: radial-gradient(circle, white 12%, #fff9 42%, transparent 70%);
+      offset-path: inset(1px round 5px);
+      animation: fixture-lap 4s linear infinite, fixture-pulse 2s ease-in-out infinite alternate;
+    }
+  }
+}
+@keyframes fixture-lap { to { offset-distance: 100%; } }
+@keyframes fixture-pulse { from { opacity: .72; } to { opacity: 1; } }
 .fixture-strip .is-live small { background: #c40033; color: white; padding: 1px 5px; border-radius: 8px; }
 .fixture-strip .fixture-stars { color: #f5b301; font-size: 9px; letter-spacing: -1px; margin-inline-start: -1px; }
 .settings-screen .football-stars { margin: 4px 0 0; }

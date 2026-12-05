@@ -31,12 +31,12 @@ test('shares a single UK matchday request and preserves cup ties, scores and mat
   assert.equal(day.matches[0].href, 'https://top-scores.skynolimit.dev/matches/42?date=' + day.date);
 });
 
-test('merges both feeds and orders matches by stars, exact watchability score, then kick-off', async t => {
+test('merges both feeds and orders matches by kick-off, then stars and exact watchability score', async t => {
   t.mock.method(globalThis, 'fetch', async url => {
     const params = new URL(url).searchParams;
     const date = params.get('start');
     const pl = { date, time: '16:30', league: 'Premier League', home_team: 'Liverpool', away_team: 'Manchester United', away_short_name: 'Man Utd', match_details_id: '1', watchability_index: { stars: 5 }, tv_channels: [{ name: 'Sky Sports Main Event', countryCode: 'GB' }] };
-    const other = { date, time: '14:30', league: 'Bundesliga', home_team: 'SV Werder Bremen', away_team: 'Hamburger SV', match_details_id: '2', watchability_index: { stars: 2 }, tv_channels: [{ name: 'Prime Video (UK)', countryCode: 'GB' }] };
+    const other = { date, time: '16:30', league: 'Bundesliga', home_team: 'SV Werder Bremen', away_team: 'Hamburger SV', match_details_id: '2', watchability_index: { stars: 2 }, tv_channels: [{ name: 'Prime Video (UK)', countryCode: 'GB' }] };
     const european = (home_team, away_team, time, score) => ({
       date, league: 'UEFA Champions League', home_team, away_team, time,
       watchability_index: { stars: 4, score }, tv_channels: ['TNT Sports 1'],
@@ -53,13 +53,37 @@ test('merges both feeds and orders matches by stars, exact watchability score, t
   t.mock.method(Date, 'now', () => realNow() + 60000); // skip past the shared cache
   const { matches } = await todaysFixtures();
   assert.deepEqual(matches.map(m => [m.home.short, m.away.short, m.premier, m.stars]), [
-    ['Liverpool', 'Man Utd', true, 5],
-    ['Arsenal', 'Dortmund', true, 4],
-    ['Galatasaray', 'Aston Villa', true, 4],
-    ['Man City', 'Napoli', true, 4],
-    ['Werder Bremen', 'Hamburg', false, 2],
     ['Brighton', 'Man Utd', true, null],
+    ['Liverpool', 'Man Utd', true, 5],
+    ['Werder Bremen', 'Hamburg', false, 2],
+    ['Galatasaray', 'Aston Villa', true, 4],
+    ['Arsenal', 'Dortmund', true, 4],
+    ['Man City', 'Napoli', true, 4],
   ]);
+});
+
+test('keeps live games in kick-off order and ranks unrated fixtures using both clubs', async t => {
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 120000);
+  t.mock.method(globalThis, 'fetch', async url => {
+    const date = new URL(url).searchParams.get('start');
+    const match = (home_team, away_team, time = '15:00') => ({ date, home_team, away_team, time });
+    return Response.json([
+      match('Arsenal', 'Spurs', 'TBC'),
+      match('Bournemouth', 'Hull City'),
+      match('Aston Villa', 'Crystal Palace'),
+      match('Leeds United', 'Ipswich Town'),
+      match('Manchester United', 'Coventry City'),
+      { ...match('Chelsea', 'Liverpool', '12:30'), score_status: '67' },
+      { ...match('Brentford', 'Manchester City', '20:00'), watchability_index: { stars: 5 } },
+      match('Fulham', 'Newcastle United'),
+    ]);
+  });
+  const { matches } = await todaysFixtures();
+  assert.deepEqual(matches.map(m => m.home.short), [
+    'Chelsea', 'Man Utd', 'Aston Villa', 'Fulham', 'Leeds United', 'Bournemouth', 'Brentford', 'Arsenal',
+  ]);
+  assert.equal(matches[1].stars, null);
 });
 
 test('shortens club names without mangling them', () => {

@@ -76,10 +76,28 @@ function watchabilityScore(m) {
   return Number.isFinite(score) && score >= 0 && score <= 100 ? score : -1;
 }
 
-function biggestMatchFirst(a, b) {
-  return (stars(b) ?? 0) - (stars(a) ?? 0)
+// Non-televised games often have no watchability rating. Mirror the Top Scores
+// club profile tiers (api/watchability.js) for ties without inventing TV stars.
+const clubProfiles = new Map([
+  [100, ['Arsenal', 'Chelsea', 'Liverpool', 'Manchester City', 'Man City', 'Manchester United', 'Man Utd', 'Tottenham', 'Tottenham Hotspur', 'Spurs']],
+  [75, ['Aston Villa', 'Newcastle', 'Newcastle United']],
+  [50, ['Everton', 'Leeds', 'Leeds United', 'West Ham', 'West Ham United', 'Nottingham Forest', 'Nottm Forest', 'Sunderland']],
+].flatMap(([score, names]) => names.map(name => [name, score])));
+
+function clubWeight(m) {
+  return (clubProfiles.get(m.home_team) ?? 25) + (clubProfiles.get(m.away_team) ?? 25);
+}
+
+function kickoffMinutes(time) {
+  const parts = /^(\d{1,2}):(\d{2})$/.exec(time);
+  return parts ? Number(parts[1]) * 60 + Number(parts[2]) : Infinity;
+}
+
+function byKickoffThenWeight(a, b) {
+  return kickoffMinutes(a.time) - kickoffMinutes(b.time)
+    || (stars(b) ?? 0) - (stars(a) ?? 0)
     || watchabilityScore(b) - watchabilityScore(a)
-    || String(a.time || '99').localeCompare(String(b.time || '99'));
+    || clubWeight(b) - clubWeight(a);
 }
 
 // One list for the day: every match, flagged when a Premier League club plays in it
@@ -89,7 +107,7 @@ async function load(date) {
   const premierIds = new Set(premier.map(m => matchId(date, m)));
   const seen = new Set(all.map(m => matchId(date, m)));
   const rows = [...all, ...premier.filter(m => !seen.has(matchId(date, m)))]
-    .sort(biggestMatchFirst);
+    .sort(byKickoffThenWeight);
   const matches = rows.map(m => {
     const id = matchId(date, m);
     const status = String(m.score_status || '').trim().toUpperCase();
